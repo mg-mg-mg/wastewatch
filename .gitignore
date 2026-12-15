@@ -6,3 +6,4 @@ demo/*.png
 .DS_Store
 runs/
 bench/results.json
+demo/index.html

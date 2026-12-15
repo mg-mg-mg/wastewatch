@@ -133,11 +133,11 @@ src/
 - 메시지는 `{role, parts:[{type,content}]}` JSON 문자열. 도구 호출/응답은 `tool_call`/`tool_call_response` + 공유 `id`.
 
 ### 10.4 v0 → v1 수정 4건 (포스트의 "how you fixed it")
-1. **도구 결과 캐시**: 동일 (tool,args) 재호출 시 캐시 반환, 스팬에 `wastewatch.cache_hit=true`. (v0는 매번 재실행·재전송)
+1. **도구 결과 캐시**: 동일 (tool,args) 재호출 시 모델에는 결과 ID 참조만 보낸다(페이로드 재전송 없음), 스팬에 `wastewatch.cache_hit=true`. (v0는 매번 재실행·재전송)
 2. **인자 검증 + 수리 루프**: zod로 도구 인자 검증, 실패 시 `error.type=invalid_tool_args` 1회 스팬 + 모델에 수리 지시. 동일 실패 2회면 중단. (v0는 같은 실패 5회 반복)
 3. **병렬 도구 실행**: 한 턴의 독립 도구 호출을 `Promise.all`로. (v0는 순차)
 4. **턴·토큰 예산**: 턴 8·입력 토큰 60k 상한, 초과 시 부분 답변 + `wastewatch.budget_exceeded=true`. (v0는 무한정 증가)
-- 429 처리: v0는 즉시 5회 재시도(백오프 없음), v1은 백오프 1회 후 캐시/축약 경로.
+- 429 처리: v0는 즉시 5회 시도(백오프 없음), v1은 시도 2회·500ms 간격.
 
 ### 10.5 측정·집계 (bench)
 - 실행 1건 = 픽스처 1개 × 1회. 모드 2 × 픽스처 3 × 반복 5 = 30 실행.

@@ -6,7 +6,9 @@ import { HARDENED, NAIVE } from "./modes.ts";
 import { runAgent, parseTurn, systemPrompt } from "./loop.ts";
 import { ToolError, tools, type Call, type Input, type ModePolicy, type State } from "./tools.ts";
 import { loadFixtures } from "../fixtures/index.ts";
-import type { Reply, Request } from "../model/client.ts";
+import { estimateTokens } from "../audit/detect.ts";
+import { audit } from "../audit/report.ts";
+import { ModelError, type Reply, type Request } from "../model/client.ts";
 import { initSentry } from "../telemetry/instrument.ts";
 import { readLedger } from "../telemetry/ledger.ts";
 import { setRunContext, withAgentSpan, withChatSpan, withToolSpan } from "../telemetry/spans.ts";
@@ -100,10 +102,14 @@ function scriptedReplies(replies: string[]): { chat: (request: Request) => Promi
 async function withLedger(run: (runId: string) => Promise<void>): Promise<void> {
   const runId = `test-${Math.random().toString(36).slice(2, 10)}`;
   created.push(runId);
-  await run(runId);
+  try {
+    await run(runId);
+  } finally {
+    await Sentry.close(5000);
+  }
 }
 
-test("v1 caches an identical tool call and marks the hit", async () => {
+test("v1 sends a short reference on an identical read and records one cache hit", async () => {
   await withLedger(async (runId) => {
     initSentry({ runId, environment: "test", release: "test" });
     setRunContext(runId);
@@ -113,21 +119,37 @@ test("v1 caches an identical tool call and marks the hit", async () => {
       request: { baseUrl: "http://127.0.0.1:1", model: "test-model", temperature: 0, messages: [] },
       signal: AbortSignal.timeout(2000),
     };
-    const outcome = await runAgent(
-      input,
-      HARDENED,
-      scriptedReplies([
-        '{"action":"tools","calls":[{"id":"c1","tool":"service_health","args":{"service":"search"}}]}',
-        '{"action":"tools","calls":[{"id":"c2","tool":"service_health","args":{"service":"search"}}]}',
-        '{"action":"final","answer":"pool exhausted because idle in transaction sessions kept keepalive connections"}',
-      ]),
-    );
+    const scripted = scriptedReplies([
+      '{"action":"tools","calls":[{"id":"c1","tool":"fetch_runbook","args":{"service":"search"}}]}',
+      '{"action":"tools","calls":[{"id":"c2","tool":"fetch_runbook","args":{"service":"search"}}]}',
+      '{"action":"final","answer":"the search index is stale"}',
+    ]);
+    let inputMessages: Request["messages"] = [];
+    const outcome = await runAgent(input, HARDENED, {
+      chat(request) {
+        inputMessages = [...request.messages];
+        return scripted.chat(request);
+      },
+    });
     await Sentry.flush(5000);
     expect(outcome.stop).toBe("final");
     const items = await readLedger(runId);
-    const hits = items.filter((item) => item.attributes["wastewatch.cache_hit"] === true);
-    expect(hits.length).toBe(1);
-    expect(items.filter((item) => item.op === "gen_ai.execute_tool").length).toBe(2);
+    const reads = items.filter((item) => item.op === "gen_ai.execute_tool");
+    const hits = reads.filter((item) => item.attributes["wastewatch.cache_hit"] === true);
+    const executed = reads.filter((item) => item.attributes["wastewatch.cache_hit"] !== true);
+    expect(hits).toHaveLength(1);
+    expect(executed).toHaveLength(1);
+    const payload = CLEAN.runbooks["search"] ?? "";
+    const reference = `cached: same result as call c1 (${payload.length} chars)`;
+    expect(reference.length).toBeLessThan(payload.length);
+    expect(executed[0]?.attributes["gen_ai.tool.call.result"]).toBe(payload);
+    expect(hits[0]?.attributes["wastewatch.source_call_id"]).toBe("c1");
+    expect(hits[0]?.attributes["gen_ai.tool.call.result"]).toBe(reference);
+    expect(inputMessages.filter(({ content }) => content.includes(JSON.stringify(payload)))).toHaveLength(1);
+    expect(inputMessages.at(-1)?.content).toBe(
+      JSON.stringify({ results: [{ id: "c2", text: reference, error: null }] }),
+    );
+    expect(audit(items).measured).toMatchObject({ cacheHits: 1, estWastedTokens: estimateTokens(payload) });
   });
 });
 
@@ -153,23 +175,133 @@ test("v1 stops a repeated failure and returns a partial answer", async () => {
   });
 });
 
-test("v0 repeats a rejected call five times, v1 once", async () => {
-  const snapshot = (policy: ModePolicy) => {
-    const stateValue = state(policy, `count-${policy.mode}`);
-    return { stateValue, policy };
-  };
-  expect(snapshot(NAIVE).stateValue.policy.invalidArgs).toBe("repeat");
-  expect(snapshot(HARDENED).stateValue.policy.invalidArgs).toBe("repair");
+test.each([
+  { policy: HARDENED, failures: 1, errors: ["429", undefined] },
+  { policy: HARDENED, failures: 4, errors: ["429", "429"] },
+  { policy: NAIVE, failures: 4, errors: ["429", "429", "429", "429", undefined] },
+])("$policy.mode retries tool 429s with $failures injected failures", async ({ policy, failures, errors }) => {
+  const fault = SECOND.faults.rateLimit;
+  if (fault === null) throw new Error("a rate-limit fixture is required");
+  await withLedger(async (runId) => {
+    initSentry({ runId, environment: "test", release: "test" });
+    const input = {
+      ...state(policy, runId).input,
+      fixture: { ...SECOND, faults: { ...SECOND.faults, rateLimit: { ...fault, calls: failures } } },
+    };
+    await runAgent(
+      input,
+      policy,
+      scriptedReplies([
+        JSON.stringify({ action: "tools", calls: [{ id: "rate-limited", tool: fault.tool, args: fault.args }] }),
+        '{"action":"final","answer":"done"}',
+      ]),
+    );
+    await Sentry.flush(5000);
+    const attempts = (await readLedger(runId)).filter((item) => item.op === "gen_ai.execute_tool");
+    expect(attempts.map(({ attributes }) => attributes["error.type"])).toEqual([...errors]);
+    expect(attempts.map(({ attributes }) => attributes["wastewatch.attempt"])).toEqual(
+      errors.map((_, index) => index + 1),
+    );
+    const [first, second] = attempts;
+    if (policy === HARDENED && first && second) {
+      expect(second.start_timestamp - first.end_timestamp).toBeGreaterThanOrEqual(0.45);
+    }
+  });
 });
 
-test("span contract: agent, chat and tool spans carry the documented attributes", async () => {
+test.each([HARDENED, NAIVE])(
+  "$mode rejects an injected malformed sibling before executing the batch",
+  async (policy) => {
+    const fault = SECOND.faults.malformed;
+    if (fault === null) throw new Error("a malformed-arguments fixture is required");
+    await withLedger(async (runId) => {
+      initSentry({ runId, environment: "test", release: "test" });
+      const scripted = scriptedReplies([
+        JSON.stringify({
+          action: "tools",
+          calls: [
+            { id: "c1", tool: "post_timeline", args: { service: "checkout", note: "should never be posted" } },
+            { id: "c2", tool: fault.tool, args: fault.args },
+          ],
+        }),
+        '{"action":"final","answer":"done"}',
+      ]);
+      let inputMessages: Request["messages"] = [];
+      await runAgent({ ...state(policy, runId).input, fixture: SECOND }, policy, {
+        chat(request) {
+          inputMessages = [...request.messages];
+          return scripted.chat(request);
+        },
+      });
+      await Sentry.flush(5000);
+      const items = await readLedger(runId);
+      const rejected = items.filter((item) => item.op === "gen_ai.execute_tool");
+      const repair = policy === HARDENED;
+      expect(rejected).toHaveLength(repair ? 1 : 5);
+      for (const { attributes } of rejected) {
+        expect(attributes).toMatchObject({
+          "wastewatch.call_id": "c2",
+          "wastewatch.rejected": true,
+          "error.type": "invalid_tool_args",
+        });
+        expect(attributes["wastewatch.repair_instruction"]).toBe(repair ? true : undefined);
+      }
+      const results = inputMessages.at(repair ? -2 : -1);
+      expect(results?.role).toBe("user");
+      expect(results?.content).toContain('"id":"c2"');
+      if (repair) {
+        const instruction = inputMessages.at(-1);
+        expect(instruction?.role).toBe("user");
+        expect(instruction?.content).toContain('call "c2"');
+        expect(instruction?.content).toContain("Return one corrected JSON object using the listed tool schemas");
+      } else {
+        expect(inputMessages.some(({ content }) => content.includes("Return one corrected JSON object"))).toBe(false);
+      }
+    });
+  },
+);
+
+test("endpoint retries each get a chat span in the same turn", async () => {
+  await withLedger(async (runId) => {
+    initSentry({ runId, environment: "test", release: "test" });
+    const input = { ...state(HARDENED, runId).input, signal: AbortSignal.timeout(10_000) };
+    const scripted = scriptedReplies(['{"action":"final","answer":"done"}']);
+    let calls = 0;
+    const outcome = await runAgent(input, HARDENED, {
+      chat(request) {
+        calls += 1;
+        if (calls <= 2) throw new ModelError("http", "endpoint failed", 500);
+        return scripted.chat(request);
+      },
+    });
+    await Sentry.flush(5000);
+    expect(outcome).toMatchObject({ stop: "final", turns: 1, retries: 2 });
+    const chats = (await readLedger(runId)).filter((item) => item.op === "gen_ai.chat");
+    expect(chats.map(({ attributes }) => attributes["wastewatch.attempt"])).toEqual([1, 2, 3]);
+    expect(chats.map(({ attributes }) => attributes["wastewatch.turn"])).toEqual([1, 1, 1]);
+    for (const { attributes } of chats.slice(0, 2)) {
+      expect(attributes["error.type"]).toBe("500");
+      expect(attributes["wastewatch.coverage_missing"]).toBe("response,usage,price");
+      expect(attributes["gen_ai.usage.input_tokens"]).toBeUndefined();
+      expect(attributes["gen_ai.usage.output_tokens"]).toBeUndefined();
+    }
+    expect(chats.at(-1)?.attributes["gen_ai.usage.input_tokens"]).toBe(100);
+  });
+});
+
+test.each([
+  ["https://api.groq.com/openai/v1", "groq"],
+  ["https://generativelanguage.googleapis.com/v1beta/openai", "google"],
+  ["https://text.pollinations.ai/openai", "pollinations"],
+  ["http://127.0.0.1:1", "127.0.0.1"],
+])("span contract for %s", async (baseUrl, provider) => {
   await withLedger(async (runId) => {
     initSentry({ runId, environment: "test", release: "test" });
     setRunContext(runId);
     const stateValue = state(HARDENED, runId);
     const call: Call = { id: "c1", tool: "search_logs", args: { service: "api", query: "pool" } };
     const request: Request = {
-      baseUrl: "http://127.0.0.1:1",
+      baseUrl,
       model: "test-model",
       temperature: 0.2,
       messages: [
@@ -181,7 +313,7 @@ test("span contract: agent, chat and tool spans carry the documented attributes"
       await withChatSpan(stateValue, request, () =>
         Promise.resolve({
           text: '{"action":"final","answer":"ok"}',
-          model: "test-model",
+          model: "resolved-model",
           finishReason: "stop",
           usage: { input: 40, output: 8 },
         }),
@@ -198,7 +330,8 @@ test("span contract: agent, chat and tool spans carry the documented attributes"
     expect(agent?.attributes["gen_ai.agent.name"]).toBe("wastewatch");
     expect(String(agent?.attributes["gen_ai.input.messages"])).toContain("Incident");
     expect(chat?.attributes["gen_ai.request.model"]).toBe("test-model");
-    expect(chat?.attributes["gen_ai.provider.name"]).toBe("openai");
+    expect(chat?.attributes["gen_ai.provider.name"]).toBe(provider);
+    expect(chat?.attributes["gen_ai.response.model"]).toBe("resolved-model");
     expect(chat?.attributes["gen_ai.usage.input_tokens"]).toBe(40);
     expect(chat?.attributes["gen_ai.usage.output_tokens"]).toBe(8);
     expect(chat?.attributes["gen_ai.conversation.id"]).toBe(runId);

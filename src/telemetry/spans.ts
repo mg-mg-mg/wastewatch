@@ -8,6 +8,11 @@ type AgentOutcome = { answer: string; stop: string };
 type Work<T> = (span: Sentry.Span) => Promise<T>;
 
 const AGENT = "wastewatch";
+const providers = new Map([
+  ["api.groq.com", "groq"],
+  ["generativelanguage.googleapis.com", "google"],
+  ["text.pollinations.ai", "pollinations"],
+]);
 const toolDefinitions = JSON.stringify(
   Object.values(tools).map(({ name, description, input }) => ({
     name,
@@ -117,6 +122,7 @@ export function withAgentSpan<T extends AgentOutcome>(state: State, work: Work<T
 }
 
 export function withChatSpan(state: State, request: Request, work: Work<Reply>, attempt = 1): Promise<Reply> {
+  const host = URL.parse(request.baseUrl)?.hostname || "unknown";
   return Sentry.startSpan(
     {
       name: `chat ${request.model}`,
@@ -125,7 +131,7 @@ export function withChatSpan(state: State, request: Request, work: Work<Reply>, 
         ...spanAttributes(state, "chat"),
         "wastewatch.turn": state.turn,
         "wastewatch.attempt": attempt,
-        "gen_ai.provider.name": request.provider ?? "openai",
+        "gen_ai.provider.name": providers.get(host) ?? host,
         "gen_ai.request.model": request.model,
         "gen_ai.system_instructions": request.messages
           .filter(({ role }) => role === "system")

@@ -1,7 +1,7 @@
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { audit } from "../audit/report.ts";
-import { ResultsSchema, type ModeSummary, type RunRecord } from "../bench.ts";
+import { ResultsSchema, type RunRecord } from "../bench.ts";
 import { readLedger, type Item } from "../telemetry/ledger.ts";
 
 function escapeHtml(value: string): string {
@@ -76,8 +76,16 @@ function waterfall(items: readonly Item[], title: string): string {
   return `<section><h3>${escapeHtml(title)}</h3><div class="waterfall">${bars}</div></section>`;
 }
 
-function pickRun(runs: readonly RunRecord[], mode: string, fixtureId: string): RunRecord | undefined {
-  return runs.find((run) => run.mode === mode && run.fixtureId === fixtureId && run.failure === null);
+function pickPair(runs: readonly RunRecord[]): [RunRecord, RunRecord] | [] {
+  const evidence = runs.filter((run) => run.completed && run.sent);
+  for (const before of evidence) {
+    if (before.mode !== "v0-naive") continue;
+    const after = evidence.find(
+      (run) => run.mode === "v1-hardened" && run.fixtureId === before.fixtureId && run.repetition === before.repetition,
+    );
+    if (after !== undefined) return [before, after];
+  }
+  return [];
 }
 
 function findingsBlock(text: string): string {
@@ -87,31 +95,10 @@ function findingsBlock(text: string): string {
 export async function buildDemo(): Promise<string> {
   const raw: unknown = await Bun.file(join("bench", "results.json")).json();
   const results = ResultsSchema.parse(raw);
-  const fixtures = [...new Set(results.runs.map((run) => run.fixtureId))];
-  const fixtureId = fixtures[0] ?? "api-db-pool";
-  const naive = pickRun(results.runs, "v0-naive", fixtureId);
-  const hardened = pickRun(results.runs, "v1-hardened", fixtureId);
-  const naiveItems = naive === undefined ? [] : await readLedger(naive.runId);
-  const hardenedItems = hardened === undefined ? [] : await readLedger(hardened.runId);
-  const naiveReport = audit(naiveItems);
-  const hardenedReport = audit(hardenedItems);
-
-  const summary = results.summary;
-  const blank: ModeSummary = {
-    runs: 0,
-    medianInputTokens: null,
-    medianOutputTokens: null,
-    medianCostUsd: null,
-    medianWallMs: null,
-    p95ChatMs: null,
-    totalFailedTools: 0,
-    totalCacheHits: 0,
-    medianTurns: null,
-    medianMatched: null,
-    medianWastedTokens: null,
-  };
-  const v0 = summary["v0-naive"] ?? blank;
-  const v1 = summary["v1-hardened"] ?? blank;
+  const fixtureCount = new Set(results.runs.map((run) => run.fixtureId)).size;
+  const [naive, hardened] = pickPair(results.runs);
+  const v0 = results.summary["v0-naive"];
+  const v1 = results.summary["v1-hardened"];
   const saving =
     v0.medianInputTokens !== null && v1.medianInputTokens !== null && v0.medianInputTokens > 0
       ? Math.round((1 - v1.medianInputTokens / v0.medianInputTokens) * 100)
@@ -126,20 +113,33 @@ export async function buildDemo(): Promise<string> {
     ],
     ["Cost / run (median)", usd(v0.medianCostUsd), usd(v1.medianCostUsd), ""],
     ["Wall time / run (median)", ms(v0.medianWallMs), ms(v1.medianWallMs), ""],
-    ["Failed tool calls (all runs)", String(v0.totalFailedTools), String(v1.totalFailedTools), ""],
-    ["Cache hits (all runs)", String(v0.totalCacheHits), String(v1.totalCacheHits), ""],
-    [
-      "Answer facts matched (median)",
-      `${num(v0.medianMatched)}/${fixtures.length > 0 ? (naive?.required ?? 3) : 3}`,
-      `${num(v1.medianMatched)}/${hardened?.required ?? 3}`,
-      "",
-    ],
+    ["Completed runs with flushed traces", String(v0.evidenceRuns), String(v1.evidenceRuns), ""],
+    ["Incomplete runs", String(v0.failedRuns), String(v1.failedRuns), ""],
+    ["Failed tool calls", String(v0.totalFailedTools), String(v1.totalFailedTools), ""],
+    ["Cache hits", String(v0.totalCacheHits), String(v1.totalCacheHits), ""],
+    ["Answer facts matched (median)", num(v0.medianMatched), num(v1.medianMatched), ""],
   ]
     .map(
       ([name, left, right, note]) =>
         `<tr><th>${escapeHtml(String(name))}</th><td>${escapeHtml(String(left))}</td><td>${escapeHtml(String(right))}</td><td class="note">${escapeHtml(String(note))}</td></tr>`,
     )
     .join("\n");
+
+  let examples =
+    "<h2>Example traces</h2><p>No completed pair with flushed traces is available for the same fixture and repetition.</p>";
+  if (naive !== undefined && hardened !== undefined) {
+    const [naiveItems, hardenedItems] = await Promise.all([readLedger(naive.runId), readLedger(hardened.runId)]);
+    examples = `
+<h2>Example traces for ${escapeHtml(naive.fixtureId)}, repetition ${naive.repetition}</h2>
+<div class="cols">
+${waterfall(naiveItems, `v0 span waterfall (${naive.runId})`)}
+${findingsBlock(audit(naiveItems).text)}
+</div>
+<div class="cols">
+${waterfall(hardenedItems, `v1 span waterfall (${hardened.runId})`)}
+${findingsBlock(audit(hardenedItems).text)}
+</div>`;
+  }
 
   const html = `<!doctype html>
 <html lang="en">
@@ -182,7 +182,7 @@ code{background:#0b0d13;border:1px solid #232734;border-radius:5px;padding:1px 5
 <body>
 <main>
 <h1>The agent doesn't just send traces to Sentry — it reads them back and stops wasting tokens.</h1>
-<p class="lede">WasteWatch triages a log incident with four tools. After every run it re-reads the exact span envelope its SDK sent and turns the waste it finds into the next version's fixes. Same fixtures, same model, ${escapeHtml(String(results.reps))} runs per mode.</p>
+<p class="lede">WasteWatch triages a log incident with four tools and audits the span envelopes recorded by the SDK transport. The benchmark grid covers ${fixtureCount} ${fixtureCount === 1 ? "fixture" : "fixtures"} × 2 modes × ${results.reps} ${results.reps === 1 ? "repetition" : "repetitions"}. The report includes ${results.runs.length} recorded runs.</p>
 
 <div class="hero">
   <div><span>Input tokens / run</span><b>${saving === null ? "n/a" : `${saving}%`}</b><span>v0 → v1 median</span></div>
@@ -197,21 +197,11 @@ code{background:#0b0d13;border:1px solid #232734;border-radius:5px;padding:1px 5
 ${cards}
 </table>
 
-<h2>Audit of one v0 run — ${escapeHtml(fixtureId)} (${escapeHtml(naive?.runId ?? "no run")})</h2>
-<div class="cols">
-${waterfall(naiveItems, "v0 span waterfall")}
-${findingsBlock(naiveReport.text)}
-</div>
-
-<h2>Audit of the same incident in v1 (${escapeHtml(hardened?.runId ?? "no run")})</h2>
-<div class="cols">
-${waterfall(hardenedItems, "v1 span waterfall")}
-${findingsBlock(hardenedReport.text)}
-</div>
+${examples}
 
 <footer>
 <p>Model <code>${escapeHtml(results.model)}</code> via <code>${escapeHtml(results.endpoint)}</code>, temperature ${escapeHtml(String(results.temperature))}, generated ${escapeHtml(results.generatedAt)}.</p>
-<p>Token waste is an estimate (characters / 4) and is labelled as such; token totals, latency and cost come from the spans themselves (<code>gen_ai.usage.*</code>, <code>gen_ai.cost.total_tokens</code>).</p>
+<p>Token waste is estimated from characters / 4. Token totals sum reported <code>gen_ai.usage.*</code> counts, and costs use <code>gen_ai.cost.total_tokens</code>. Run wall time comes from a local timer.</p>
 <p>Reproduce: <code>bun install &amp;&amp; SENTRY_DSN=&lt;your dsn&gt; bun run bench</code>. Then <code>bun run demo</code> rebuilds this page from your own runs.</p>
 </footer>
 </main>

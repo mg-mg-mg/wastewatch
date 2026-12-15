@@ -28,9 +28,8 @@ export type ModePolicy = {
   independentCalls: "serial" | "parallel";
   maxTurns: 8 | null;
   maxInputTokens: 60000 | null;
-  retries429: 5 | 1;
+  retries429: 5 | 2;
   delayMs429: 0 | 500;
-  exhausted429: "error" | "cache-or-summary";
 };
 
 export type Input = { runId: string; fixture: Fixture; request: Request; signal: AbortSignal };

@@ -16,7 +16,10 @@ export function audit(items: readonly Item[], pricePerToken: number | null = nul
   const findings = detect({ items, pricePerToken });
   const measured = totals(items);
   const estWastedTokens = findings.reduce((sum, finding) => sum + finding.tokens_wasted_est, 0);
-  const share = measured.inputTokens === 0 ? 0 : Math.round((estWastedTokens / measured.inputTokens) * 100);
+  const share =
+    measured.chatsWithUsage < measured.chats
+      ? "n/a"
+      : `${measured.inputTokens === 0 ? 0 : Math.round((estWastedTokens / measured.inputTokens) * 100)}% of measured input`;
   const lines: string[] = [];
 
   lines.push("WasteWatch audit");
@@ -24,10 +27,10 @@ export function audit(items: readonly Item[], pricePerToken: number | null = nul
     `spans: ${items.length} · model calls: ${measured.chats} · tool calls: ${measured.tools} (failed ${measured.failedTools}, cache hits ${measured.cacheHits})`,
   );
   lines.push(
-    `measured: input ${measured.inputTokens} tokens · output ${measured.outputTokens} tokens · cost ${usd(measured.costUsd)}`,
+    `measured: input ${measured.inputTokens} tokens from ${measured.chatsWithUsage} of ${measured.chats} model calls · output ${measured.outputTokens} tokens · cost ${usd(measured.costUsd)}`,
   );
   lines.push(
-    `estimated waste: ${estWastedTokens} tokens (${share}% of measured input) · ${usd(pricePerToken === null ? null : estWastedTokens * pricePerToken)}`,
+    `estimated waste: ${estWastedTokens} tokens (share: ${share}) · ${usd(pricePerToken === null ? null : estWastedTokens * pricePerToken)}`,
   );
   lines.push("");
 

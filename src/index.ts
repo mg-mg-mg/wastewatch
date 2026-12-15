@@ -135,11 +135,13 @@ async function commandBench(args: readonly string[]): Promise<number> {
   });
   const summary = results.summary;
   console.log("");
-  console.log("mode          runs  in(med)  out(med)  cost(med)  wall p95  failed  cache  matched");
+  console.log(
+    "mode          runs  evidence  failed runs  in(med)  out(med)  cost(med)  wall(med)  failed tools  cache  matched",
+  );
   for (const mode of ["v0-naive", "v1-hardened"] as const) {
     const row = summary[mode];
     console.log(
-      `${mode.padEnd(13)} ${String(row.runs).padStart(4)}  ${String(row.medianInputTokens ?? "-").padStart(7)}  ${String(row.medianOutputTokens ?? "-").padStart(8)}  ${(row.medianCostUsd === null ? "-" : row.medianCostUsd.toFixed(6)).padStart(9)}  ${String(row.medianWallMs ?? "-").padStart(7)}  ${String(row.totalFailedTools).padStart(6)}  ${String(row.totalCacheHits).padStart(5)}  ${String(row.medianMatched ?? "-").padStart(7)}`,
+      `${mode.padEnd(13)} ${String(row.runs).padStart(4)}  ${String(row.evidenceRuns).padStart(8)}  ${String(row.failedRuns).padStart(11)}  ${String(row.medianInputTokens ?? "-").padStart(7)}  ${String(row.medianOutputTokens ?? "-").padStart(8)}  ${(row.medianCostUsd === null ? "-" : row.medianCostUsd.toFixed(6)).padStart(9)}  ${String(row.medianWallMs ?? "-").padStart(9)}  ${String(row.totalFailedTools).padStart(12)}  ${String(row.totalCacheHits).padStart(5)}  ${String(row.medianMatched ?? "-").padStart(7)}`,
     );
   }
   console.log("\nwrote bench/results.json");
@@ -182,7 +184,11 @@ async function commandAudit(args: readonly string[]): Promise<number> {
     return 2;
   }
   const items = await readLedger(runId);
-  const report = audit(items);
+  const pricePerMillion = Number(process.env["WASTEWATCH_ASSUME_PRICE"]?.trim() || NaN);
+  const report = audit(
+    items,
+    Number.isFinite(pricePerMillion) && pricePerMillion >= 0 ? pricePerMillion / 1_000_000 : null,
+  );
   console.log(report.text);
   return 0;
 }

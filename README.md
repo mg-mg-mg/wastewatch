@@ -2,10 +2,10 @@
 
 **An on-call triage agent that reads its own Sentry Agent Tracing spans back and stops wasting tokens.**
 
-Most agent demos send traces to Sentry and stop there. WasteWatch closes the loop: every run writes
-the exact span envelope its SDK sends, and a post-run audit turns that envelope into findings
-(`duplicate_tool_call`, `retry_storm`, `context_bloat`, `failed_tool_loop`) with the span ids and the
-tokens each one cost. Those findings become the next version of the agent: v0 → v1 in this repo.
+Most agent demos send traces to Sentry and stop there. WasteWatch closes the loop: every run keeps a
+ledger of the span items its instrumentation produced, and a post-run audit turns that ledger into
+findings (`duplicate_tool_call`, `retry_storm`, `context_bloat`, `failed_tool_loop`) with the span ids
+and the tokens each one wasted. Those findings are what drove v0 → v1 in this repo.
 
 Same fixtures, same model, same prompt. The only thing that changes is what the traces taught it.
 
@@ -42,7 +42,8 @@ bun run demo        # writes demo/index.html, no server needed
 ```
 
 No Sentry DSN? Everything still runs: spans are produced and captured in `runs/<runId>/ledger.jsonl`
-through an inert DSN, and the audit reads that ledger. Nothing leaves the machine.
+and the audit reads that ledger. No trace data leaves the machine without a DSN; the model calls still
+go to the endpoint you configured.
 
 ## What the agent does
 
@@ -73,17 +74,19 @@ verified against the AI Agents dashboard:
 | span | op | key attributes |
 | --- | --- | --- |
 | `invoke_agent wastewatch` | `gen_ai.invoke_agent` | `gen_ai.agent.name`, `gen_ai.input.messages`, `gen_ai.output.messages` |
-| `chat <model>` | `gen_ai.chat` | `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.provider.name`, `gen_ai.system_instructions`, `gen_ai.input.messages`, `gen_ai.tool.definitions`, `gen_ai.output.messages`, `gen_ai.response.finish_reasons`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.cost.total_tokens` |
+| `chat <model>` | `gen_ai.chat` (one span per HTTP attempt) | `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.provider.name`, `gen_ai.system_instructions`, `gen_ai.input.messages`, `gen_ai.tool.definitions`, `gen_ai.output.messages`, `gen_ai.response.finish_reasons`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.cost.total_tokens` |
 | `execute_tool <tool>` | `gen_ai.execute_tool` | `gen_ai.tool.name`, `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result`, `error.type` on failure |
 
-Every span also carries `gen_ai.conversation.id` (Sentry Conversations), `wastewatch.run_id`,
-`wastewatch.mode`, `wastewatch.turn` and `wastewatch.attempt`. v1 adds `wastewatch.cache_hit`,
-`wastewatch.source_call_id`, `wastewatch.budget_exceeded` and `wastewatch.stop_reason`.
+Every span carries `gen_ai.conversation.id` (Sentry Conversations), `wastewatch.run_id` and
+`wastewatch.mode`; the agent span also carries `wastewatch.stop_reason` and `wastewatch.turns`. Chat
+and tool spans carry `wastewatch.turn` and `wastewatch.attempt`, so a provider retry is a separate
+chat span instead of hiding inside one. v1 adds `wastewatch.cache_hit`, `wastewatch.source_call_id`,
+`wastewatch.repair_instruction` and `wastewatch.budget_exceeded`.
 
-Token usage and cost are the provider's own numbers, not estimates: `gen_ai.usage.*` comes from the
-chat completion response and `gen_ai.cost.total_tokens` is computed from a per-million-token table in
-[`src/telemetry/cost.ts`](src/telemetry/cost.ts). When a model has no known price and
-`WASTEWATCH_ASSUME_PRICE` is unset, the cost attribute is omitted rather than invented.
+Token usage is the provider's own `usage` object, never an estimate: `gen_ai.usage.input_tokens` and
+`gen_ai.usage.output_tokens`. Cost is **calculated** from a per-million-token price table in
+[`src/telemetry/cost.ts`](src/telemetry/cost.ts), so it is labelled as calculated, and when a price
+is assumed through `WASTEWATCH_ASSUME_PRICE` the audit still calls the waste column an estimate.
 
 ## What changed between v0 and v1
 
@@ -93,13 +96,13 @@ chat completion response and `gen_ai.cost.total_tokens` is computed from a per-m
 | rejected arguments | same call retried 5× | one rejection, then a repair message | `error.type=invalid_tool_args` count |
 | repeated failure | 5 attempts before giving up | stops at 2 with a partial answer | `wastewatch.failure_count`, `wastewatch.stop_reason=loop` |
 | independent calls | serial | `Promise.all` | overlapping sibling spans |
-| provider 429 | 5 immediate retries | 1 retry with backoff | `wastewatch.attempt` |
-| run length | unbounded | 8 turns / 60k input tokens | `wastewatch.budget_exceeded` |
+| provider 429 on a tool | 5 immediate attempts | 2 attempts, 500 ms apart | `wastewatch.attempt` |
+| run length | no turn cap, failure guard only | 8 turns, stops once reported input passes 60k | `wastewatch.budget_exceeded` |
 
 ## The audit
 
-`bun run audit --run <runId>` reads `runs/<runId>/ledger.jsonl` — the bytes the SDK sent to Sentry —
-and prints:
+`bun run audit --run <runId>` reads `runs/<runId>/ledger.jsonl` — the span items the instrumentation
+handed to the SDK — and prints (shape shown; the numbers below are illustrative, not a benchmark):
 
 ```
 WasteWatch audit
@@ -112,10 +115,12 @@ estimated waste: 4,180 tokens (34% of measured input) · $0.009390
    spans: 6f2a..., 91bc...
 ```
 
-- **Measured** = `gen_ai.usage.*` and `gen_ai.cost.total_tokens` from the spans.
-- **Estimated** = characters ÷ 4 for how much of a tool result was resent. The report never mixes the
-  two: waste is always labelled an estimate, and the measured input total sits beside it as the
-  cross-check.
+- **Measured** = `gen_ai.usage.*` from the spans, counted only from calls that reported it.
+- **Estimated** = characters ÷ 4, and only for a tool result the trace shows was actually re-sent in
+  a later model call. Each token is attributed to at most one finding; retry storms and failed loops
+  report attempts and time, not tokens. The report prints `input N tokens from M of K model calls`
+  so a partial usage sample cannot pass as a total, and it prints the waste share only when every
+  call reported usage.
 
 ## Configuration
 
@@ -135,7 +140,11 @@ machine with no signup. Point `WASTEWATCH_BASE_URL` at any provider for a strong
 ## Results
 
 <!-- RESULTS:START -->
-_Filled by `bun run bench`; the numbers and the run file are in [`bench/results.json`](bench/results.json)._
+_No benchmark is committed: `bench/results.json` is written by `bun run bench` on your machine and is
+gitignored here, because the numbers belong to the endpoint and model you run. A run needs an
+endpoint that accepts the agent's system prompt (about 3 KB) and its largest tool result (about
+4.4 KB). The keyless anonymous tier of the default endpoint rejects requests that large, so point
+`WASTEWATCH_BASE_URL`/`WASTEWATCH_API_KEY` at a free-tier key before quoting any number._
 <!-- RESULTS:END -->
 
 ## Project layout
@@ -145,13 +154,20 @@ src/
   agent/      loop.ts (turn loop, JSON protocol), modes.ts (v0/v1 policies), tools.ts
   audit/      detect.ts (four detectors), report.ts (human output)
   telemetry/  instrument.ts, spans.ts (gen_ai contract), ledger.ts (transport tee), cost.ts
-  model/      client.ts (OpenAI-compatible client, pacing, retries)
+  model/      client.ts (OpenAI-compatible client, one HTTP attempt, pacing)
   fixtures/   three incident fixtures with injected faults and ground truth
   bench.ts, index.ts, demo/build.ts
 ```
 
 ## Honest notes
 
+- **What is verified in this repo.** `bun test` (31 tests), `tsc --noEmit`, `oxlint --type-aware` and
+  `oxfmt --check` pass; span attributes match the contract table above; a manual-instrumentation
+  spike's spans were confirmed in the Sentry `wastewatch` project's AI Agents dashboard
+  (including the Conversations replay).
+- **What is not verified yet.** No benchmark against a hosted model is committed, so this repo makes
+  no savings or latency claim. Capture the Sentry screenshots and the demo page only after a keyed
+  run, and label every number with the run id it came from.
 - **Bun needs manual instrumentation.** On Bun 1.4.5 the Sentry SDK cannot see the OpenAI client's
   diagnostics channel, so `openai` SDK auto-instrumentation yields only `http.client` spans. This
   repo instruments manually, which is also what makes the custom `wastewatch.*` attributes possible.

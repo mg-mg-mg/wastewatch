@@ -2,8 +2,8 @@ import { mkdir } from "node:fs/promises";
 import { z } from "zod";
 import { join } from "node:path";
 import { HARDENED, NAIVE } from "./agent/modes.ts";
-import { runAgent } from "./agent/loop.ts";
-import { chatWithRetry, type Message, type Request } from "./model/client.ts";
+import { runAgent, type Outcome } from "./agent/loop.ts";
+import { chatComplete, ModelError } from "./model/client.ts";
 import { loadFixtures, type Fixture } from "./fixtures/index.ts";
 import { audit } from "./audit/report.ts";
 import { readLedger } from "./telemetry/ledger.ts";
@@ -11,37 +11,59 @@ import { initSentry } from "./telemetry/instrument.ts";
 import type { Mode } from "./agent/tools.ts";
 import * as Sentry from "@sentry/bun";
 
-export type RunRecord = {
-  runId: string;
-  fixtureId: string;
-  mode: Mode;
-  repetition: number;
-  startedAt: string;
-  model: string;
-  endpoint: string;
-  temperature: number;
-  stop: string;
-  turns: number;
-  chats: number;
-  tools: number;
-  failedTools: number;
-  cacheHits: number;
-  inputTokens: number;
-  outputTokens: number;
-  costUsd: number | null;
-  wallMs: number;
-  p50ChatMs: number | null;
-  p95ChatMs: number | null;
-  estWastedTokens: number;
-  matched: number;
-  required: number;
-  endpointRetries: number;
-  failure: string | null;
-  answer: string;
-};
+function endpointOrigin(baseUrl: string): string {
+  const url = URL.parse(baseUrl);
+  return url?.protocol === "http:" || url?.protocol === "https:" ? url.origin : "unknown";
+}
+
+const RunSchema = z
+  .object({
+    runId: z.string(),
+    fixtureId: z.string(),
+    mode: z.enum(["v0-naive", "v1-hardened"]),
+    repetition: z.number(),
+    startedAt: z.string(),
+    model: z.string(),
+    endpoint: z.string().transform(endpointOrigin),
+    temperature: z.number(),
+    stop: z.string(),
+    sent: z.boolean().default(false),
+    completed: z.boolean().optional(),
+    turns: z.number(),
+    chats: z.number(),
+    tools: z.number(),
+    failedTools: z.number(),
+    cacheHits: z.number(),
+    inputTokens: z.number(),
+    outputTokens: z.number(),
+    costUsd: z.number().nullable(),
+    wallMs: z.number(),
+    chatDurationsMs: z.array(z.number().nonnegative()).default([]),
+    p50ChatMs: z.number().nullable(),
+    p95ChatMs: z.number().nullable(),
+    estWastedTokens: z.number(),
+    matched: z.number(),
+    required: z.number(),
+    endpointRetries: z.number(),
+    failure: z
+      .string()
+      .nullable()
+      .transform((failure) =>
+        failure === null ||
+        /^(?:ModelError (?:http [1-5][0-9]{2}|http|network|shape|aborted)|Ledger unavailable)$/u.test(failure)
+          ? failure
+          : "Run failed",
+      ),
+    answer: z.string(),
+  })
+  .transform((run) => ({ ...run, completed: run.completed ?? (run.stop === "final" && run.failure === null) }));
+
+export type RunRecord = z.infer<typeof RunSchema>;
 
 export type ModeSummary = {
   runs: number;
+  evidenceRuns: number;
+  failedRuns: number;
   medianInputTokens: number | null;
   medianOutputTokens: number | null;
   medianCostUsd: number | null;
@@ -54,69 +76,18 @@ export type ModeSummary = {
   medianWastedTokens: number | null;
 };
 
-export const ResultsSchema = z.object({
-  generatedAt: z.string(),
-  model: z.string(),
-  endpoint: z.string(),
-  temperature: z.number(),
-  reps: z.number(),
-  summary: z.record(
-    z.string(),
-    z.object({
-      runs: z.number(),
-      medianInputTokens: z.number().nullable(),
-      medianOutputTokens: z.number().nullable(),
-      medianCostUsd: z.number().nullable(),
-      medianWallMs: z.number().nullable(),
-      p95ChatMs: z.number().nullable(),
-      totalFailedTools: z.number(),
-      totalCacheHits: z.number(),
-      medianTurns: z.number().nullable(),
-      medianMatched: z.number().nullable(),
-      medianWastedTokens: z.number().nullable(),
-    }),
-  ),
-  runs: z.array(
-    z.object({
-      runId: z.string(),
-      fixtureId: z.string(),
-      mode: z.enum(["v0-naive", "v1-hardened"]),
-      repetition: z.number(),
-      startedAt: z.string(),
-      model: z.string(),
-      endpoint: z.string(),
-      temperature: z.number(),
-      stop: z.string(),
-      turns: z.number(),
-      chats: z.number(),
-      tools: z.number(),
-      failedTools: z.number(),
-      cacheHits: z.number(),
-      inputTokens: z.number(),
-      outputTokens: z.number(),
-      costUsd: z.number().nullable(),
-      wallMs: z.number(),
-      p50ChatMs: z.number().nullable(),
-      p95ChatMs: z.number().nullable(),
-      estWastedTokens: z.number(),
-      matched: z.number(),
-      required: z.number(),
-      endpointRetries: z.number(),
-      failure: z.string().nullable(),
-      answer: z.string(),
-    }),
-  ),
-});
+export const ResultsSchema = z
+  .object({
+    generatedAt: z.string(),
+    model: z.string(),
+    endpoint: z.string().transform(endpointOrigin),
+    temperature: z.number(),
+    reps: z.number(),
+    runs: z.array(RunSchema),
+  })
+  .transform((results) => ({ ...results, summary: summarize(results.runs) }));
 
-export type Results = {
-  generatedAt: string;
-  model: string;
-  endpoint: string;
-  temperature: number;
-  reps: number;
-  summary: Record<Mode, ModeSummary>;
-  runs: RunRecord[];
-};
+export type Results = z.infer<typeof ResultsSchema>;
 
 export type BenchOptions = {
   dsn?: string;
@@ -159,6 +130,7 @@ export async function runOne(
   const runId = `${mode === "v0-naive" ? "v0" : "v1"}-${fixture.id}-r${repetition}-${stamp()}`;
   const startedAt = new Date().toISOString();
   await mkdir(join("runs", runId), { recursive: true });
+  await Sentry.close(10_000);
   initSentry({
     runId,
     environment: "bench",
@@ -166,22 +138,12 @@ export async function runOne(
     ...(options.dsn === undefined ? {} : { dsn: options.dsn }),
   });
 
-  const chatMs: number[] = [];
-  const counter = { retries: 0 };
-  const chat = async (request: Request) => {
-    const started = performance.now();
-    try {
-      return await chatWithRetry(request, AbortSignal.timeout(120_000), counter);
-    } finally {
-      chatMs.push(Math.round(performance.now() - started));
-    }
-  };
-
   const policy = mode === "v0-naive" ? NAIVE : HARDENED;
   const wallStart = performance.now();
-  let record: RunRecord;
+  let outcome: Outcome | undefined;
+  let failure: string | null = null;
   try {
-    const outcome = await runAgent(
+    outcome = await runAgent(
       {
         runId,
         fixture,
@@ -189,76 +151,64 @@ export async function runOne(
           baseUrl: options.baseUrl,
           model: options.model,
           temperature: options.temperature,
-          messages: [] as Message[],
+          messages: [],
         },
-        signal: AbortSignal.timeout(120_000),
+        signal: new AbortController().signal,
       },
       policy,
-      { chat },
+      { chat: (request) => chatComplete(request, AbortSignal.timeout(120_000)) },
     );
-    const wallMs = Math.round(performance.now() - wallStart);
-    await Sentry.flush(10_000);
-    const items = await readLedger(runId);
-    const report = audit(items);
-    record = {
-      runId,
-      fixtureId: fixture.id,
-      mode,
-      repetition,
-      startedAt,
-      model: options.model,
-      endpoint: options.baseUrl,
-      temperature: options.temperature,
-      stop: outcome.stop,
-      turns: outcome.turns,
-      chats: report.measured.chats,
-      tools: report.measured.tools,
-      failedTools: report.measured.failedTools,
-      cacheHits: report.measured.cacheHits,
-      inputTokens: report.measured.inputTokens,
-      outputTokens: report.measured.outputTokens,
-      costUsd: report.measured.costUsd,
-      wallMs,
-      p50ChatMs: median(chatMs),
-      p95ChatMs: percentile(chatMs, 0.95),
-      estWastedTokens: report.measured.estWastedTokens,
-      matched: score(outcome.answer, fixture),
-      required: fixture.expected.mustInclude.length,
-      endpointRetries: counter.retries,
-      failure: null,
-      answer: outcome.answer,
-    };
   } catch (error) {
-    await Sentry.flush(5_000).catch(() => false);
-    record = {
-      runId,
-      fixtureId: fixture.id,
-      mode,
-      repetition,
-      startedAt,
-      model: options.model,
-      endpoint: options.baseUrl,
-      temperature: options.temperature,
-      stop: "error",
-      turns: 0,
-      chats: chatMs.length,
-      tools: 0,
-      failedTools: 0,
-      cacheHits: 0,
-      inputTokens: 0,
-      outputTokens: 0,
-      costUsd: null,
-      wallMs: Math.round(performance.now() - wallStart),
-      p50ChatMs: median(chatMs),
-      p95ChatMs: percentile(chatMs, 0.95),
-      estWastedTokens: 0,
-      matched: 0,
-      required: fixture.expected.mustInclude.length,
-      endpointRetries: counter.retries,
-      failure: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
-      answer: "",
-    };
+    failure =
+      error instanceof ModelError
+        ? `ModelError ${error.kind}${error.kind === "http" && error.status !== undefined ? ` ${error.status}` : ""}`
+        : "Run failed";
   }
+  const wallMs = Math.round(performance.now() - wallStart);
+  const sent = await Sentry.flush(10_000).catch(() => false);
+  const items = await readLedger(runId).catch(() => {
+    failure ??= "Ledger unavailable";
+    return [];
+  });
+  const chats = items.filter(({ op }) => op === "gen_ai.chat");
+  const chatDurationsMs = chats.map(({ start_timestamp, end_timestamp }) => (end_timestamp - start_timestamp) * 1000);
+  const { measured } = audit(items);
+  const record: RunRecord = {
+    runId,
+    fixtureId: fixture.id,
+    mode,
+    repetition,
+    startedAt,
+    model: options.model,
+    endpoint: endpointOrigin(options.baseUrl),
+    temperature: options.temperature,
+    stop: failure === null ? (outcome?.stop ?? "error") : "error",
+    completed: outcome?.stop === "final" && failure === null,
+    sent,
+    turns: outcome?.turns ?? 0,
+    chats: measured.chats,
+    tools: measured.tools,
+    failedTools: measured.failedTools,
+    cacheHits: measured.cacheHits,
+    inputTokens: measured.inputTokens,
+    outputTokens: measured.outputTokens,
+    costUsd: measured.costUsd,
+    wallMs,
+    chatDurationsMs,
+    p50ChatMs: median(chatDurationsMs),
+    p95ChatMs: percentile(chatDurationsMs, 0.95),
+    estWastedTokens: measured.estWastedTokens,
+    matched: outcome === undefined ? 0 : score(outcome.answer, fixture),
+    required: fixture.expected.mustInclude.length,
+    endpointRetries:
+      outcome?.retries ??
+      chats.filter(({ attributes }) => {
+        const attempt = attributes["wastewatch.attempt"];
+        return typeof attempt === "number" && attempt > 1;
+      }).length,
+    failure,
+    answer: outcome?.answer ?? "",
+  };
   options.log(
     `${record.mode} ${record.fixtureId} r${repetition} · ${record.stop} · turns ${record.turns} · in ${record.inputTokens} · out ${record.outputTokens} · wall ${record.wallMs}ms · tools ${record.tools} (failed ${record.failedTools}) · matched ${record.matched}/${record.required}`,
   );
@@ -266,20 +216,19 @@ export async function runOne(
 }
 
 /** Merge one run into bench/results.json without losing earlier cells. */
-export async function appendRun(record: RunRecord): Promise<Results> {
+export async function appendRun(input: RunRecord): Promise<Results> {
+  const record = RunSchema.parse(input);
   const path = join("bench", "results.json");
   const runs: RunRecord[] = [];
   const file = Bun.file(path);
   if (await file.exists()) {
-    const parsed = ResultsSchema.safeParse(await file.json());
-    if (parsed.success) {
-      runs.push(
-        ...parsed.data.runs.filter(
-          (run) =>
-            !(run.fixtureId === record.fixtureId && run.mode === record.mode && run.repetition === record.repetition),
-        ),
-      );
-    }
+    const previous = ResultsSchema.parse(await file.json());
+    runs.push(
+      ...previous.runs.filter(
+        (run) =>
+          !(run.fixtureId === record.fixtureId && run.mode === record.mode && run.repetition === record.repetition),
+      ),
+    );
   }
   runs.push(record);
   const results: Results = {
@@ -298,15 +247,20 @@ export async function appendRun(record: RunRecord): Promise<Results> {
 
 export function summarize(runs: readonly RunRecord[]): Record<Mode, ModeSummary> {
   const build = (mode: Mode): ModeSummary => {
-    const group = runs.filter((run) => run.mode === mode);
-    const chats = group.flatMap((run) => (run.p95ChatMs === null ? [] : [run.p95ChatMs]));
+    const modeRuns = runs.filter((run) => run.mode === mode);
+    const group = modeRuns.filter((run) => run.completed && run.sent);
     return {
-      runs: group.length,
+      runs: modeRuns.length,
+      evidenceRuns: group.length,
+      failedRuns: modeRuns.filter((run) => !run.completed).length,
       medianInputTokens: median(group.map((run) => run.inputTokens)),
       medianOutputTokens: median(group.map((run) => run.outputTokens)),
       medianCostUsd: median(group.filter((run) => run.costUsd !== null).map((run) => run.costUsd ?? 0)),
       medianWallMs: median(group.map((run) => run.wallMs)),
-      p95ChatMs: percentile(chats, 0.95),
+      p95ChatMs: percentile(
+        group.flatMap((run) => run.chatDurationsMs),
+        0.95,
+      ),
       totalFailedTools: group.reduce((sum, run) => sum + run.failedTools, 0),
       totalCacheHits: group.reduce((sum, run) => sum + run.cacheHits, 0),
       medianTurns: median(group.map((run) => run.turns)),
@@ -329,7 +283,7 @@ export async function bench(options: BenchOptions): Promise<Results> {
   const results: Results = {
     generatedAt: new Date().toISOString(),
     model: options.model,
-    endpoint: options.baseUrl,
+    endpoint: endpointOrigin(options.baseUrl),
     temperature: options.temperature,
     reps: options.reps,
     summary: summarize(runs),

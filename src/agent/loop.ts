@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { Fixture } from "../fixtures/index.ts";
-import { chatComplete, type Message, type Request } from "../model/client.ts";
+import { chatComplete, ModelError, type Message, type Reply, type Request } from "../model/client.ts";
 import { withAgentSpan, withChatSpan, withToolSpan } from "../telemetry/spans.ts";
 import {
   injectMalformedArgs,
@@ -24,7 +24,7 @@ export type Diagnostic = "invalid_json" | "missing_action" | "unknown_tool" | "i
 export type Problem = { error: Diagnostic; index: number | null; detail: string };
 export type Parsed = Action | Final | Problem;
 export type Stop = "final" | "budget" | "loop" | "protocol";
-export type Outcome = { answer: string; stop: Stop; turns: number };
+export type Outcome = { answer: string; stop: Stop; turns: number; retries: number };
 export type Deps = { chat: typeof chatComplete };
 
 const RawCall = z.object({ id: z.string().optional(), tool: z.string(), args: z.unknown() });
@@ -201,30 +201,30 @@ async function executeOnce(state: State, call: Call, attempt: number, index: num
   );
 }
 
-/** Run one call under the mode policy: reuse, retry, or reject exactly as that mode does. */
-async function runCall(state: State, raw: Call, index: number): Promise<Executed> {
-  const policy = state.policy;
-  const call = injectMalformedArgs(raw, state);
-  const key = callKey(call.tool, call.args);
-  const validation = validateCall(call);
-
-  if (!validation.ok) {
-    const detail = validation.detail;
-    const failure = { id: call.id, text: `Tool ${call.tool} failed: ${detail}`, error: "invalid_tool_args" };
-    const attempts = policy.invalidArgs === "repeat" ? policy.stopAtSameFailure : 1;
-    for (let attempt = 1; attempt <= attempts; attempt += 1) {
-      await withToolSpan(
-        state,
-        call,
-        async (span) => {
-          span.setAttribute("wastewatch.rejected", true);
-          throw new ToolError("invalid_tool_args", detail);
-        },
-        { attempt, callIndex: index },
-      ).catch(() => undefined);
-    }
-    return { result: failure, failureKey: `${key}|invalid_tool_args` };
+async function rejectCall(state: State, call: Call, index: number, detail: string): Promise<Executed> {
+  const repair = state.policy.invalidArgs === "repair";
+  const attempts = repair ? 1 : state.policy.stopAtSameFailure;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    await withToolSpan(
+      state,
+      call,
+      async (span) => {
+        span.setAttribute("wastewatch.rejected", true);
+        if (repair) span.setAttribute("wastewatch.repair_instruction", true);
+        throw new ToolError("invalid_tool_args", detail);
+      },
+      { attempt, callIndex: index },
+    ).catch(() => undefined);
   }
+  return {
+    result: { id: call.id, text: `Tool ${call.tool} failed: ${detail}`, error: "invalid_tool_args" },
+    failureKey: `${callKey(call.tool, call.args)}|invalid_tool_args`,
+  };
+}
+
+async function runCall(state: State, call: Call, index: number): Promise<Executed> {
+  const policy = state.policy;
+  const key = callKey(call.tool, call.args);
 
   const readOnly = call.tool !== "post_timeline";
   if (policy.cache && readOnly) {
@@ -232,7 +232,11 @@ async function runCall(state: State, raw: Call, index: number): Promise<Executed
     if (inFlight !== undefined) {
       const cached = await inFlight.catch(() => null);
       if (cached !== null) {
-        const reference: ToolResult = { id: call.id, text: cached.text, error: cached.error };
+        const reference: ToolResult = {
+          id: call.id,
+          text: `cached: same result as call ${cached.id} (${cached.text.length} chars)`,
+          error: cached.error,
+        };
         await withToolSpan(
           state,
           call,
@@ -279,17 +283,23 @@ function partialAnswer(messages: readonly Message[], stop: Stop): string {
   return body.length > 0 && !body.startsWith("{") ? body : `Run stopped before a final answer (${stop}).`;
 }
 
-function repairMessage(problem: Problem): string {
-  const where = problem.index === null ? "the message" : `calls[${problem.index}]`;
+function repairMessage(problem: Problem, callId?: string): string {
+  const where =
+    callId !== undefined
+      ? `call ${JSON.stringify(callId)}`
+      : problem.index === null
+        ? "the message"
+        : `calls[${problem.index}]`;
+  const alternative = callId === undefined ? " or a final answer" : "";
   return (
     `Your response failed validation (${problem.error} at ${where}: ${problem.detail}). ` +
-    "Return one corrected JSON object using the listed tool schemas or a final answer. " +
+    `Return one corrected JSON object using the listed tool schemas${alternative}. ` +
     "Do not include Markdown or commentary."
   );
 }
 
 /**
- * The agent loop. One model call per turn; tools run as siblings of the model span, never inside it.
+ * Tools run as siblings of the model attempt spans.
  */
 export async function runAgent(
   input: Input,
@@ -297,15 +307,16 @@ export async function runAgent(
   deps: Deps = { chat: chatComplete },
 ): Promise<Outcome> {
   const state = initialState(input, policy);
+  let retries = 0;
   const messages: Message[] = [
     { role: "system", content: systemPrompt(input.fixture) },
     { role: "user", content: input.fixture.prompt },
   ];
 
   return withAgentSpan(state, async (root) => {
-    const finish = (outcome: Outcome, extra: Record<string, string | number> = {}): Outcome => {
+    const finish = (outcome: Omit<Outcome, "retries">, extra: Record<string, string | number> = {}): Outcome => {
       root.setAttributes({ "wastewatch.stop_reason": outcome.stop, "wastewatch.turns": outcome.turns, ...extra });
-      return outcome;
+      return { ...outcome, retries };
     };
 
     for (;;) {
@@ -325,7 +336,22 @@ export async function runAgent(
         temperature: input.request.temperature,
         messages,
       };
-      const reply = await withChatSpan(state, request, () => deps.chat(request, input.signal));
+      let reply: Reply;
+      for (let attempt = 1; ; attempt += 1) {
+        try {
+          reply = await withChatSpan(state, request, () => deps.chat(request, input.signal), attempt);
+          break;
+        } catch (error) {
+          const retryable =
+            error instanceof ModelError &&
+            (error.kind === "network" ||
+              (error.kind === "http" && (error.status === 402 || error.status === 429 || (error.status ?? 0) >= 500)));
+          if (!retryable || attempt === 3 || input.signal.aborted) throw error;
+          await sleep(1000 * attempt);
+          if (input.signal.aborted) throw error;
+          retries += 1;
+        }
+      }
       messages.push({ role: "assistant", content: reply.text });
       if (reply.usage !== null) {
         state.inputTokens += reply.usage.input;
@@ -353,11 +379,20 @@ export async function runAgent(
         return finish({ answer: parsed.answer, stop: "final", turns: state.turn });
       }
 
+      const calls = parsed.calls.map((call) => injectMalformedArgs(call, state));
+      const rejected = calls
+        .map((call, index) => {
+          const validation = validateCall(call);
+          return validation.ok ? null : { call, index, detail: validation.detail };
+        })
+        .find((entry) => entry !== null);
       const executed: Executed[] = [];
-      if (policy.independentCalls === "parallel") {
-        executed.push(...(await Promise.all(parsed.calls.map((call, index) => runCall(state, call, index)))));
+      if (rejected !== undefined) {
+        executed.push(await rejectCall(state, rejected.call, rejected.index, rejected.detail));
+      } else if (policy.independentCalls === "parallel") {
+        executed.push(...(await Promise.all(calls.map((call, index) => runCall(state, call, index)))));
       } else {
-        for (const [index, call] of parsed.calls.entries()) {
+        for (const [index, call] of calls.entries()) {
           executed.push(await runCall(state, call, index));
         }
       }
@@ -368,6 +403,10 @@ export async function runAgent(
           results: executed.map(({ result }) => ({ id: result.id, text: result.text, error: result.error })),
         }),
       });
+      if (rejected !== undefined && policy.invalidArgs === "repair") {
+        const { call, index, detail } = rejected;
+        messages.push({ role: "user", content: repairMessage({ error: "invalid_args", index, detail }, call.id) });
+      }
 
       let repeated = 0;
       for (const { failureKey } of executed) {

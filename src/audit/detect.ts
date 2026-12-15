@@ -1,3 +1,4 @@
+import { z } from "zod";
 import type { Item } from "../telemetry/ledger.ts";
 
 export type Pattern = "duplicate_tool_call" | "retry_storm" | "context_bloat" | "failed_tool_loop";
@@ -38,6 +39,11 @@ function string(item: Item, key: string): string | null {
   return typeof value === "string" ? value : null;
 }
 
+function flag(item: Item, key: string): boolean {
+  const value = item.attributes[key];
+  return value === true || value === "true";
+}
+
 function isTool(item: Item): boolean {
   return item.op === "gen_ai.execute_tool";
 }
@@ -70,32 +76,121 @@ function money(tokens: number, pricePerToken: number | null): number | null {
   return pricePerToken === null ? null : tokens * pricePerToken;
 }
 
-/** Chat spans that ran after the given span, i.e. how many more times its result was resent. */
-function chatsAfter(items: readonly Item[], span: Item): number {
-  return items.filter((item) => isChat(item) && item.start_timestamp > span.start_timestamp).length;
+function laterChats(items: readonly Item[], tool: Item): Item[] {
+  return items
+    .filter((item) => isChat(item) && item.trace_id === tool.trace_id && item.start_timestamp >= tool.end_timestamp)
+    .toSorted(byStart);
+}
+
+const ChatMessages = z.array(
+  z.object({
+    role: z.string(),
+    parts: z.array(z.object({ type: z.string(), id: z.string().optional(), content: z.unknown() })),
+  }),
+);
+
+function resentChats(items: readonly Item[], toolSpan: Item): Item[] {
+  const result = resultText(toolSpan);
+  if (result.length === 0) return [];
+  const callId = string(toolSpan, "wastewatch.call_id");
+  const sourceId = string(toolSpan, "wastewatch.source_call_id");
+  const toolTurn = number(toolSpan, "wastewatch.turn");
+  if (
+    (callId === null || toolTurn === null) &&
+    items.some(
+      (item) =>
+        item !== toolSpan &&
+        isTool(item) &&
+        item.trace_id === toolSpan.trace_id &&
+        (callId === null || string(item, "wastewatch.call_id") === callId) &&
+        (toolTurn === null || number(item, "wastewatch.turn") === toolTurn) &&
+        (resultText(item) === result || (sourceId !== null && string(item, "wastewatch.source_call_id") === sourceId)),
+    )
+  ) {
+    return [];
+  }
+  return laterChats(items, toolSpan).filter((chat) => {
+    const input = string(chat, "gen_ai.input.messages");
+    if (input === null) return false;
+    let messages: unknown;
+    try {
+      messages = JSON.parse(input);
+    } catch {
+      return false;
+    }
+    const parsed = ChatMessages.safeParse(messages);
+    if (!parsed.success) {
+      // Flat message histories lack response parts. Match the JSON-escaped payload.
+      return (
+        input.includes(JSON.stringify(result).slice(1, -1)) ||
+        (sourceId !== null && input.includes(JSON.stringify(sourceId)))
+      );
+    }
+    // Each assistant reply starts a turn, so reused call IDs still identify distinct results.
+    let turn = 0;
+    return parsed.data.some(({ role, parts }) => {
+      if (role === "assistant") turn += 1;
+      return (
+        role === "tool" &&
+        (toolTurn === null || turn === 0 || turn === toolTurn) &&
+        parts.some(
+          ({ type, id, content }) =>
+            type === "tool_call_response" &&
+            (callId === null || id === callId) &&
+            (content === result || (sourceId !== null && content === sourceId)),
+        )
+      );
+    });
+  });
+}
+
+function toolCalls(items: readonly Item[]): Item[][] {
+  const calls: Item[][] = [];
+  const active = new Map<string, Item[]>();
+  for (const item of items.filter(isTool).toSorted(byStart)) {
+    const key = JSON.stringify([
+      item.trace_id,
+      number(item, "wastewatch.turn"),
+      string(item, "wastewatch.call_id"),
+      toolKey(item),
+    ]);
+    const attempt = number(item, "wastewatch.attempt") ?? 1;
+    const group = attempt > 1 ? active.get(key) : undefined;
+    if (group === undefined) {
+      const call = [item];
+      calls.push(call);
+      active.set(key, call);
+    } else {
+      group.push(item);
+    }
+  }
+  return calls;
 }
 
 export function duplicateToolCalls(items: readonly Item[]): Finding[] {
   const seen = new Map<string, Item>();
   const findings: Finding[] = [];
-  for (const item of [...items].toSorted(byStart).filter(isTool)) {
-    if (string(item, "wastewatch.cache_hit") === "true") continue;
-    const key = toolKey(item);
+  for (const call of toolCalls(items)) {
+    const item = call.at(-1);
+    if (item === undefined || flag(item, "wastewatch.cache_hit")) continue;
+    const key = `${item.trace_id}|${toolKey(item)}`;
     const first = seen.get(key);
     if (first === undefined) {
       seen.set(key, item);
       continue;
     }
-    const reused = chatsAfter(items, item);
-    const tokens = estimateTokens(resultText(item)) * Math.max(reused, 1);
+    const resent = resentChats(items, item).length;
+    const resultTokens = estimateTokens(resultText(item));
     findings.push({
       pattern: "duplicate_tool_call",
       span_ids: [first.span_id, item.span_id],
-      tokens_wasted_est: tokens,
-      cost_usd_est: money(tokens, null),
+      tokens_wasted_est: resultTokens * resent,
+      cost_usd_est: null,
       sentence:
-        `${string(item, "gen_ai.tool.name") ?? "tool"} was called with identical arguments ${reused + 1} more than once; ` +
-        `the same ${estimateTokens(resultText(item))}-token result was sent again on the ${reused} later turn(s).`,
+        `${string(item, "gen_ai.tool.name") ?? "tool"} was called again with identical arguments. ` +
+        (resent === 0
+          ? "The repeat cost no model tokens."
+          : `Its result of ${resultTokens} estimated tokens appeared in ${resent} later model call(s).`),
     });
   }
   return findings;
@@ -103,54 +198,63 @@ export function duplicateToolCalls(items: readonly Item[]): Finding[] {
 
 export function retryStorms(items: readonly Item[]): Finding[] {
   const findings: Finding[] = [];
-  const groups = new Map<string, Item[]>();
-  for (const item of [...items].toSorted(byStart).filter(isTool)) {
-    const attempt = number(item, "wastewatch.attempt") ?? 1;
-    if (attempt < 2) continue;
-    const key = toolKey(item);
-    const group = groups.get(key) ?? [];
-    group.push(item);
-    groups.set(key, group);
-  }
-  for (const group of groups.values()) {
+  const report = (group: Item[]): void => {
     const first = group[0];
-    if (first === undefined || group.length < 2) continue;
-    const tokens = group.reduce((sum, item) => sum + estimateTokens(resultText(item)), 0);
+    const last = group.at(-1);
+    if (first === undefined || last === undefined || group.length < 2) return;
+    const elapsedMs = Math.round((last.end_timestamp - first.start_timestamp) * 1000);
     findings.push({
       pattern: "retry_storm",
       span_ids: group.map((item) => item.span_id),
-      tokens_wasted_est: tokens,
-      cost_usd_est: money(tokens, null),
+      tokens_wasted_est: 0,
+      cost_usd_est: null,
       sentence:
-        `${string(first, "gen_ai.tool.name") ?? "tool"} was retried ${group.length} times in a row ` +
-        `after the same failure; each retry resent the request and produced no new information.`,
+        `${string(first, "gen_ai.tool.name") ?? "tool"} had ${group.length} consecutive failed attempts ` +
+        `during retries, adding ${elapsedMs} ms of wall time.`,
     });
+  };
+  for (const call of toolCalls(items)) {
+    let group: Item[] = [];
+    let previous = 0;
+    for (const item of call) {
+      const attempt = number(item, "wastewatch.attempt") ?? 1;
+      const failedRetry = attempt >= 2 && string(item, "error.type") !== null;
+      if (!failedRetry || attempt !== previous + 1) {
+        report(group);
+        group = [];
+      }
+      if (failedRetry) group.push(item);
+      previous = attempt;
+    }
+    report(group);
   }
   return findings;
 }
 
-export function contextBloat(items: readonly Item[], share = 0.4): Finding[] {
+export function contextBloat(items: readonly Item[], share = 0.4, duplicates = duplicateToolCalls(items)): Finding[] {
   const findings: Finding[] = [];
-  for (const item of [...items].toSorted(byStart).filter(isTool)) {
+  const claimed = new Set(duplicates.map(({ span_ids }) => span_ids[1]));
+  for (const call of toolCalls(items)) {
+    const item = call.at(-1);
+    if (item === undefined || claimed.has(item.span_id)) continue;
     const resultTokens = estimateTokens(resultText(item));
-    const after = items
-      .filter((candidate) => isChat(candidate) && candidate.start_timestamp > item.start_timestamp)
-      .slice(0, 1);
-    const followUp = after[0];
+    if (resultTokens === 0) continue;
+    const followUp = laterChats(items, item)[0];
     if (followUp === undefined) continue;
     const inputTokens = number(followUp, "gen_ai.usage.input_tokens");
     if (inputTokens === null || inputTokens === 0) continue;
     if (resultTokens / inputTokens < share) continue;
-    const resent = chatsAfter(items, item);
-    const tokens = resultTokens * resent;
+    const resent = resentChats(items, item).length - 1;
+    if (resent <= 0) continue;
     findings.push({
       pattern: "context_bloat",
       span_ids: [item.span_id, followUp.span_id],
-      tokens_wasted_est: tokens,
-      cost_usd_est: money(tokens, null),
+      tokens_wasted_est: resultTokens * resent,
+      cost_usd_est: null,
       sentence:
         `One ${string(item, "gen_ai.tool.name") ?? "tool"} result of ${resultTokens} estimated tokens was ` +
-        `${Math.round((resultTokens / inputTokens) * 100)}% of the next request (${inputTokens} tokens) and stayed in context for ${resent} more turn(s).`,
+        `equivalent to ${Math.round((resultTokens / inputTokens) * 100)}% of the next request (${inputTokens} tokens) ` +
+        `and appeared in ${resent} model call(s) after its first delivery.`,
     });
   }
   return findings;
@@ -162,7 +266,7 @@ export function failedToolLoops(items: readonly Item[]): Finding[] {
     .filter((item) => isTool(item) && (string(item, "error.type") !== null || item.status === "error"));
   const groups = new Map<string, Item[]>();
   for (const item of failures) {
-    const key = `${string(item, "gen_ai.tool.name") ?? item.name}|${string(item, "error.type") ?? item.status ?? "error"}`;
+    const key = `${item.trace_id}|${string(item, "gen_ai.tool.name") ?? item.name}|${string(item, "error.type") ?? item.status ?? "error"}`;
     const group = groups.get(key) ?? [];
     group.push(item);
     groups.set(key, group);
@@ -170,35 +274,34 @@ export function failedToolLoops(items: readonly Item[]): Finding[] {
   const findings: Finding[] = [];
   for (const group of groups.values()) {
     const first = group[0];
-    if (first === undefined || group.length < 2) continue;
-    const last = group[group.length - 1];
-    const microseconds = last === undefined ? 0 : last.start_timestamp - first.start_timestamp;
+    const last = group.at(-1);
+    if (first === undefined || last === undefined || group.length < 2) continue;
     const between = items.filter(
       (item) =>
         isChat(item) &&
-        last !== undefined &&
-        item.start_timestamp >= first.start_timestamp &&
-        item.start_timestamp <= last.start_timestamp,
+        item.trace_id === first.trace_id &&
+        item.start_timestamp > first.start_timestamp &&
+        item.start_timestamp < last.start_timestamp,
     );
-    const tokens = between.reduce((sum, item) => sum + (number(item, "gen_ai.usage.input_tokens") ?? 0), 0);
     findings.push({
       pattern: "failed_tool_loop",
       span_ids: group.map((item) => item.span_id),
-      tokens_wasted_est: tokens,
-      cost_usd_est: money(tokens, null),
+      tokens_wasted_est: 0,
+      cost_usd_est: null,
       sentence:
-        `${string(first, "gen_ai.tool.name") ?? "tool"} failed ${group.length} times with the same error ` +
-        `over ${Math.round(microseconds)}s, and ${between.length} model call(s) ran between the first and last failure.`,
+        `${string(first, "gen_ai.tool.name") ?? "tool"} failed ${group.length} times with the same error. ` +
+        `The ${between.length} model call(s) between the first and last failure are counted separately in measured input.`,
     });
   }
   return findings;
 }
 
 export function detect({ items, pricePerToken }: AuditInput): Finding[] {
+  const duplicates = duplicateToolCalls(items);
   const findings = [
-    ...duplicateToolCalls(items),
+    ...duplicates,
     ...retryStorms(items),
-    ...contextBloat(items),
+    ...contextBloat(items, 0.4, duplicates),
     ...failedToolLoops(items),
   ].toSorted((left, right) => right.tokens_wasted_est - left.tokens_wasted_est);
   return findings.map((finding) => ({
@@ -209,6 +312,7 @@ export function detect({ items, pricePerToken }: AuditInput): Finding[] {
 
 export type Totals = {
   chats: number;
+  chatsWithUsage: number;
   tools: number;
   failedTools: number;
   cacheHits: number;
@@ -225,13 +329,18 @@ export function totals(items: readonly Item[]): Totals {
   let costUsd = 0;
   let costKnown = false;
   let chats = 0;
+  let chatsWithUsage = 0;
   let tools = 0;
   let failedTools = 0;
   let cacheHits = 0;
   for (const item of items) {
     if (isChat(item)) {
       chats += 1;
-      inputTokens += number(item, "gen_ai.usage.input_tokens") ?? 0;
+      const input = number(item, "gen_ai.usage.input_tokens");
+      if (input !== null) {
+        inputTokens += input;
+        chatsWithUsage += 1;
+      }
       outputTokens += number(item, "gen_ai.usage.output_tokens") ?? 0;
       const cost = number(item, "gen_ai.cost.total_tokens");
       if (cost !== null) {
@@ -242,11 +351,12 @@ export function totals(items: readonly Item[]): Totals {
     if (isTool(item)) {
       tools += 1;
       if (string(item, "error.type") !== null || item.status === "error") failedTools += 1;
-      if (string(item, "wastewatch.cache_hit") === "true") cacheHits += 1;
+      if (flag(item, "wastewatch.cache_hit")) cacheHits += 1;
     }
   }
   return {
     chats,
+    chatsWithUsage,
     tools,
     failedTools,
     cacheHits,

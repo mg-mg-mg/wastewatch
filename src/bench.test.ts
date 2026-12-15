@@ -1,0 +1,118 @@
+import { expect, spyOn, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as Sentry from "@sentry/bun";
+import { appendRun, loadFixturesFor, runOne, summarize } from "./bench.ts";
+import { buildDemo } from "./demo/build.ts";
+
+test("benchmark keeps failed or unflushed runs out of summaries and pairs demo traces by repetition", async () => {
+  const [fixture] = loadFixturesFor("checkout-429");
+  if (fixture === undefined) throw new Error("fixture required");
+  const options = {
+    baseUrl: "https://user:password@api.groq.com/path-secret?key=query-secret#fragment-secret",
+    model: "test-alias",
+    temperature: 0,
+    reps: 2,
+    fixtures: [fixture],
+    log: () => undefined,
+  };
+  const cwd = process.cwd();
+  const directory = await mkdtemp(join(tmpdir(), "wastewatch-test-"));
+  process.chdir(directory);
+  const fetch = spyOn(globalThis, "fetch");
+  const stub = (reply: () => Response) =>
+    Object.assign(() => Promise.resolve(reply()), { preconnect: () => undefined });
+  const success = () =>
+    Response.json({
+      model: "test-model",
+      choices: [{ message: { content: '{"action":"final","answer":"done"}' }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 100, completion_tokens: 10 },
+    });
+  try {
+    fetch.mockImplementation(stub(success));
+    const before1 = await runOne(fixture, "v0-naive", 1, options);
+    const previousClient = Sentry.getClient();
+    expect(before1).toMatchObject({ sent: true, completed: true, chats: 1, endpoint: "https://api.groq.com" });
+    expect(before1.chatDurationsMs).toHaveLength(1);
+
+    fetch.mockImplementationOnce(stub(() => new Response("provider-body-secret", { status: 401 })));
+    const failed = await runOne(fixture, "v1-hardened", 3, options);
+    expect(previousClient?.getOptions().enabled).toBe(false);
+    expect(failed).toMatchObject({ completed: false, sent: true, failure: "ModelError http 401" });
+
+    fetch.mockImplementationOnce(
+      stub(() => {
+        const transport = Sentry.getClient()?.getTransport();
+        if (transport === undefined) throw new Error("transport required");
+        const flush = transport.flush.bind(transport);
+        spyOn(transport, "flush").mockImplementation(async (timeout) => {
+          await flush(timeout);
+          return false;
+        });
+        return success();
+      }),
+    );
+    const unsent = await runOne(fixture, "v1-hardened", 1, options);
+    expect(unsent).toMatchObject({ sent: false, completed: true, inputTokens: 100 });
+
+    const before2 = await runOne(fixture, "v0-naive", 2, options);
+    const after2 = await runOne(fixture, "v1-hardened", 2, options);
+    const summary = summarize([
+      { ...before1, chatDurationsMs: Array<number>(20).fill(10), p95ChatMs: 10 },
+      { ...before2, chatDurationsMs: [90], p95ChatMs: 90 },
+      failed,
+      { ...unsent, inputTokens: 0, outputTokens: 0, wallMs: 0 },
+      after2,
+    ]);
+    expect(summary["v0-naive"].p95ChatMs).toBe(10);
+    expect(summary["v1-hardened"]).toMatchObject({
+      runs: 3,
+      evidenceRuns: 1,
+      failedRuns: 1,
+      medianInputTokens: 100,
+      medianOutputTokens: 10,
+      medianWallMs: after2.wallMs,
+      p95ChatMs: after2.p95ChatMs,
+    });
+
+    await appendRun(before1);
+    // Simulate a saved record from before flush results and redaction were recorded.
+    const results = await Bun.file("bench/results.json").json();
+    await Bun.write(
+      "bench/results.json",
+      JSON.stringify({
+        ...results,
+        endpoint: options.baseUrl,
+        runs: [
+          {
+            ...failed,
+            endpoint: options.baseUrl,
+            failure: "provider-body-secret",
+            sent: undefined,
+            completed: undefined,
+          },
+        ],
+      }),
+    );
+    for (const run of [before1, unsent, before2, after2]) await appendRun(run);
+    const persisted = await Bun.file("bench/results.json").text();
+    const html = await Bun.file(await buildDemo()).text();
+    for (const secret of ["password", "path-secret", "query-secret", "fragment-secret", "provider-body-secret"]) {
+      expect(persisted).not.toContain(secret);
+      expect(html).not.toContain(secret);
+    }
+    expect(persisted).toContain('"failure": "Run failed"');
+    expect(html).toContain("1 fixture × 2 modes × 3 repetitions");
+    expect(html).toContain("5 recorded runs");
+    expect(html).toContain(before2.runId);
+    expect(html).toContain(after2.runId);
+    expect(html).not.toContain(before1.runId);
+    expect(html).not.toContain(unsent.runId);
+  } finally {
+    fetch.mockRestore();
+    await Sentry.close(5000);
+    process.chdir(cwd);
+    await rm(directory, { recursive: true, force: true });
+  }
+});

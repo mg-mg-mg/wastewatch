@@ -15,9 +15,8 @@ type ModePolicy = {
   independentCalls: "serial" | "parallel"
   maxTurns: 8 | null
   maxInputTokens: 60000 | null
-  retries429: 5 | 1
+  retries429: 5 | 2
   delayMs429: 0 | 500
-  exhausted429: "error" | "cache-or-summary"
 }
 declare const policies: Readonly<Record<Mode, ModePolicy>>
 
@@ -198,10 +197,10 @@ Use the same prompt, schemas, model and fixtures. Each executed attempt, cache l
 | Scheduling | Sequential | Promise.all for independent reads, serialize timeline writes as barriers | `wastewatch.parallel`, `wastewatch.turn`, sibling time overlap |
 | Turn limit | Unbounded | At most eight model turns, including repairs | `wastewatch.turn`, root `wastewatch.budget_exceeded`, `wastewatch.limit=turns` |
 | Input limit | Unbounded | 60,000 cumulative input tokens, stop with partial answer | `wastewatch.input_total`, `wastewatch.budget_exceeded`, `wastewatch.limit=input` |
-| 429 retry | Five immediate retries after initial attempt | One retry after 500 ms | `error.type=429`, `wastewatch.attempt`, `wastewatch.backoff_ms` |
-| Persistent 429 | Return error | Reuse available prior success or give a short unavailable-result summary | `wastewatch.fallback` = error, cache or summary |
+| 429 retry | Five immediate attempts | Two attempts, 500 ms apart | `error.type=429`, `wastewatch.attempt` |
+| Persistent 429 | Return the failure to the model | Return the failure after the second attempt | `error.type=429` on the final attempt |
 
-Budget check before each request uses prior usage plus estimated next input. After each reply reconcile with actual usage, retaining estimates only when usage is missing. Accept a final answer on the last allowed turn. Otherwise stop before more work when exhausted and summarize collected evidence locally. Transport retries share a turn. The malformed-call guard excludes 429s. Cache hits rebind the result to the new call ID. Only a prior read may supply fallback data, never a fabricated write acknowledgement.
+Budget check after each reply uses the reported usage; the run stops on the reply that takes cumulative input past 60,000. Chat spans are one per HTTP attempt, so a transport retry is visible as `wastewatch.attempt` 1, 2, 3 on the same turn. The malformed-call guard excludes 429s. Cache hits rebind the result to the new call ID and send a short reference, never the payload again.
 
 ## 5. Audit formulas
 

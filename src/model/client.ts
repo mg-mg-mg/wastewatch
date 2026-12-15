@@ -7,7 +7,6 @@ export type Request = {
   temperature: number;
   messages: readonly Message[];
   maxTokens?: number;
-  provider?: string;
 };
 export type Usage = { input: number; output: number };
 export type Reply = { text: string; model: string; finishReason: string; usage: Usage | null };
@@ -61,6 +60,7 @@ export async function chatComplete(request: Request, signal: AbortSignal): Promi
   let response: Response | undefined;
   let data: unknown;
   try {
+    await pace();
     response = await fetch(`${request.baseUrl.replace(/\/+$/, "")}/chat/completions`, {
       method: "POST",
       headers,
@@ -119,31 +119,4 @@ async function pace(): Promise<void> {
   const wait = lastCallAt + interval - Date.now();
   if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
   lastCallAt = Date.now();
-}
-
-export type RetryCounter = { retries: number };
-
-/** One paced call with endpoint-level retries. The fixture 429 fault is a tool fault, not this. */
-export async function chatWithRetry(
-  request: Request,
-  signal: AbortSignal,
-  counter: RetryCounter = { retries: 0 },
-  attempts = 3,
-): Promise<Reply> {
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      await pace();
-      return await chatComplete(request, signal);
-    } catch (error) {
-      const status = error instanceof ModelError ? error.status : undefined;
-      const retryable =
-        error instanceof ModelError &&
-        (error.kind === "network" ||
-          (error.kind === "http" && (status === 402 || status === 429 || (status ?? 500) >= 500)));
-      if (!retryable || attempt >= attempts) throw error;
-      counter.retries += 1;
-      const backoff = minIntervalMs() > 0 ? minIntervalMs() : 1000 * attempt;
-      await new Promise((resolve) => setTimeout(resolve, backoff));
-    }
-  }
 }

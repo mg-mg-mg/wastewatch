@@ -14,7 +14,6 @@ export const NAIVE: ModePolicy = {
   maxInputTokens: null,
   retries429: 5,
   delayMs429: 0,
-  exhausted429: "error",
 };
 
 /**
@@ -29,9 +28,8 @@ export const HARDENED: ModePolicy = {
   independentCalls: "parallel",
   maxTurns: 8,
   maxInputTokens: 60_000,
-  retries429: 1,
+  retries429: 2,
   delayMs429: 500,
-  exhausted429: "cache-or-summary",
 };
 
 export const POLICIES: Readonly<Record<Mode, ModePolicy>> = {

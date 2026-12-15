@@ -3,26 +3,25 @@ import type { Item } from "../telemetry/ledger.ts";
 import { audit } from "./report.ts";
 import { contextBloat, duplicateToolCalls, estimateTokens, failedToolLoops, retryStorms, totals } from "./detect.ts";
 
-function span(partial: Partial<Item> & { span_id: string; start_timestamp: number; end_timestamp: number }): Item {
+function chat(spanId: string, start: number, inputTokens: number | null, results: Record<string, string> = {}): Item {
   return {
-    trace_id: "t1",
-    op: "gen_ai.chat",
-    name: "chat test",
-    status: null,
-    attributes: {},
-    ...partial,
-  };
-}
-
-function chat(id: string, start: number, inputTokens: number): Item {
-  return span({
-    span_id: id,
+    span_id: spanId,
+    trace_id: "trace",
     op: "gen_ai.chat",
     name: "chat test-model",
+    status: null,
     start_timestamp: start,
     end_timestamp: start + 1,
-    attributes: { "gen_ai.usage.input_tokens": inputTokens, "gen_ai.usage.output_tokens": 5 },
-  });
+    attributes: {
+      ...(inputTokens === null ? {} : { "gen_ai.usage.input_tokens": inputTokens, "gen_ai.usage.output_tokens": 5 }),
+      "gen_ai.input.messages": JSON.stringify([
+        {
+          role: "tool",
+          parts: Object.entries(results).map(([id, content]) => ({ type: "tool_call_response", id, content })),
+        },
+      ]),
+    },
+  };
 }
 
 function tool(
@@ -31,21 +30,24 @@ function tool(
   name: string,
   args: string,
   result: string,
-  extra: Record<string, string | number> = {},
+  extra: Item["attributes"] = {},
 ): Item {
-  return span({
+  return {
     span_id: id,
+    trace_id: "trace",
     op: "gen_ai.execute_tool",
     name: `execute_tool ${name}`,
+    status: null,
     start_timestamp: start,
     end_timestamp: start + 0.5,
     attributes: {
+      "wastewatch.call_id": id,
       "gen_ai.tool.name": name,
       "gen_ai.tool.call.arguments": args,
       "gen_ai.tool.call.result": result,
       ...extra,
     },
-  });
+  };
 }
 
 test("estimateTokens is characters divided by four", () => {
@@ -53,52 +55,123 @@ test("estimateTokens is characters divided by four", () => {
   expect(estimateTokens("")).toBe(0);
 });
 
-test("duplicate tool calls are reported once per repeat", () => {
+test("duplicates charge only chats that carried the repeated call's result", () => {
+  const payload = 'log "429"\n'.repeat(40);
   const items = [
-    chat("c1", 1, 100),
-    tool("t1", 2, "search_logs", '{"service":"api","query":"pool"}', "a".repeat(400)),
-    chat("c2", 3, 150),
-    tool("t2", 4, "search_logs", '{"query":"pool","service":"api"}', "a".repeat(400)),
-    chat("c3", 5, 200),
+    tool("t1", 1, "search_logs", '{"service":"api","query":"pool"}', payload),
+    chat("c1", 2, 200, { t1: payload }),
+    tool("t2", 3, "search_logs", '{"query":"pool","service":"api"}', payload),
+    chat("c2", 4, 200, { t1: payload }),
+    chat("c3", 5, 300, { t1: payload, t2: payload }),
+    chat("c4", 6, 300, { t1: payload, t2: payload }),
+    tool("t3", 7, "search_logs", '{"service":"api","query":"pool"}', payload),
+    chat("c5", 8, 300, { t1: payload, t2: payload }),
   ];
   const findings = duplicateToolCalls(items);
-  expect(findings.length).toBe(1);
-  expect(findings[0]?.span_ids).toEqual(["t1", "t2"]);
-  expect(findings[0]?.tokens_wasted_est).toBe(100);
+  expect(findings).toHaveLength(2);
+  expect(findings[0]).toMatchObject({ span_ids: ["t1", "t2"], tokens_wasted_est: 3 * estimateTokens(payload) });
+  expect(findings[1]).toMatchObject({ span_ids: ["t1", "t3"], tokens_wasted_est: 0 });
+  expect(findings[1]?.sentence).toContain("repeat cost no model tokens");
+  const report = audit(items);
+  expect(report.findings.filter(({ pattern }) => pattern === "context_bloat")).toMatchObject([
+    { span_ids: ["t1", "c1"], tokens_wasted_est: 4 * estimateTokens(payload) },
+  ]);
+  expect(report.measured.estWastedTokens).toBe(7 * estimateTokens(payload));
 });
 
-test("cache hits are not counted as duplicates", () => {
+test("boolean cache hits are counted and skipped as duplicates", () => {
   const items = [
-    tool("t1", 2, "service_health", '{"service":"api"}', "x"),
-    tool("t2", 4, "service_health", '{"service":"api"}', "x", { "wastewatch.cache_hit": "true" }),
-    chat("c3", 5, 50),
+    tool("t1", 2, "service_health", "{}", "healthy"),
+    tool("t2", 4, "service_health", "{}", "cached: same result as call t1 (7 chars)", {
+      "wastewatch.cache_hit": true,
+      "wastewatch.source_call_id": "t1",
+    }),
+    chat("c3", 5, 100),
   ];
-  expect(duplicateToolCalls(items).length).toBe(0);
+  expect(duplicateToolCalls(items)).toHaveLength(0);
+  expect(totals(items).cacheHits).toBe(1);
 });
 
-test("retry storms need a second attempt on the same call", () => {
+test("legacy string cache hits are still recognized", () => {
   const items = [
-    tool("t1", 1, "service_health", '{"service":"api"}', "429", { "wastewatch.attempt": 1 }),
-    tool("t2", 2, "service_health", '{"service":"api"}', "429", { "wastewatch.attempt": 2 }),
-    tool("t3", 3, "service_health", '{"service":"api"}', "ok", { "wastewatch.attempt": 3 }),
+    tool("t1", 2, "service_health", "{}", "healthy"),
+    tool("t2", 4, "service_health", "{}", "healthy", { "wastewatch.cache_hit": "true" }),
+  ];
+  expect(duplicateToolCalls(items)).toHaveLength(0);
+  expect(totals(items).cacheHits).toBe(1);
+});
+
+test("retry storms group only consecutive failed retries of the same call", () => {
+  const attempt = (id: string, start: number, callId: string, index: number, failed: boolean) =>
+    tool(id, start, "service_health", '{"service":"api"}', failed ? "429" : "ok", {
+      "wastewatch.call_id": callId,
+      "wastewatch.attempt": index,
+      ...(failed ? { "error.type": "429" } : {}),
+    });
+  const items = [
+    attempt("t1", 1, "c1", 1, true),
+    attempt("t2", 2, "c1", 2, true),
+    attempt("t3", 3, "c2", 2, true),
+    attempt("t4", 4, "c1", 3, true),
+    attempt("t5", 5, "c1", 4, false),
+    attempt("t6", 6, "c1", 5, true),
+    attempt("t7", 7, "c1", 7, true),
   ];
   const findings = retryStorms(items);
-  expect(findings.length).toBe(1);
-  expect(findings[0]?.span_ids.length).toBe(2);
+  expect(findings).toHaveLength(1);
+  expect(findings[0]).toMatchObject({ span_ids: ["t2", "t4"], tokens_wasted_est: 0 });
+  expect(findings[0]?.sentence).toContain("2 consecutive failed attempts");
+  expect(findings[0]?.sentence).toContain("2500 ms");
 });
 
-test("context bloat needs a single result to dominate the next request", () => {
+test("context bloat uses the next chat's usage and counts only verified copies after first delivery", () => {
+  const payload = "b".repeat(2000);
+  const source = tool("t1", 1, "fetch_runbook", '{"service":"db"}', payload);
+  const next = chat("c1", 2, 1000, { t1: payload });
+  const later = chat("c2", 3, 2000, { t1: payload });
+  const findings = contextBloat([later, source, chat("c3", 4, 1200), next]);
+  expect(findings).toHaveLength(1);
+  expect(findings[0]).toMatchObject({ span_ids: ["t1", "c1"], tokens_wasted_est: 500 });
+  expect(contextBloat([source, chat("c0", 1.5, 2000), next, later])).toHaveLength(0);
+});
+
+test("a reference requires its own response in a later chat", () => {
+  const reference = "cached: same result as call c1 (3184 chars)";
+  const hit = tool("t2", 2, "fetch_runbook", "{}", reference, {
+    "wastewatch.call_id": "c2",
+    "wastewatch.cache_hit": true,
+    "wastewatch.source_call_id": "c1",
+  });
   const items = [
-    tool("t1", 1, "fetch_runbook", '{"service":"db"}', "b".repeat(2000)),
-    chat("c2", 2, 1000),
-    chat("c3", 3, 1200),
+    hit,
+    chat("c3", 3, 20, { c1: "original result", c2: reference }),
+    chat("c4", 4, 20, { c1: "original result" }),
+    chat("c5", 5, 20, { c2: "c1" }),
   ];
-  const findings = contextBloat(items);
-  expect(findings.length).toBe(1);
-  expect(findings[0]?.tokens_wasted_est).toBeGreaterThan(0);
+  expect(contextBloat(items)).toMatchObject([{ tokens_wasted_est: estimateTokens(reference) }]);
 });
 
-test("failed tool loops group by tool and error type", () => {
+test("flat serialized chat inputs also carry escaped result text", () => {
+  const payload = 'log "429"\n'.repeat(40);
+  const source = tool("t1", 1, "search_logs", "{}", payload);
+  const first = chat("c1", 2, 200);
+  first.attributes["gen_ai.input.messages"] = JSON.stringify([{ role: "tool", content: payload }]);
+  const second = { ...first, span_id: "c2", start_timestamp: 3, end_timestamp: 4 };
+  expect(contextBloat([source, first, second])[0]?.tokens_wasted_est).toBe(estimateTokens(payload));
+});
+
+test("indistinguishable tool spans cannot both claim the same response", () => {
+  const payload = "a".repeat(400);
+  const items = [
+    tool("t1", 1, "fetch_runbook", "{}", payload, { "wastewatch.call_id": null }),
+    tool("t2", 2, "fetch_runbook", "{}", payload, { "wastewatch.call_id": null }),
+    chat("c1", 3, 200, { t1: payload }),
+    chat("c2", 4, 200, { t1: payload }),
+  ];
+  expect(audit(items).measured.estWastedTokens).toBe(0);
+});
+
+test("failed tool loops group by tool and error and report intervening model calls separately", () => {
   const items = [
     tool("t1", 1, "fetch_runbook", '{"service":"db"}', "bad", { "error.type": "invalid_tool_args" }),
     chat("c2", 2, 300),
@@ -106,35 +179,37 @@ test("failed tool loops group by tool and error type", () => {
     chat("c3", 4, 400),
   ];
   const findings = failedToolLoops(items);
-  expect(findings.length).toBe(1);
-  expect(findings[0]?.tokens_wasted_est).toBe(300);
+  expect(findings).toHaveLength(1);
+  expect(findings[0]?.tokens_wasted_est).toBe(0);
+  expect(findings[0]?.sentence).toContain("1 model call(s)");
+  expect(findings[0]?.sentence).toContain("counted separately");
 });
 
-test("audit separates measured totals from the waste estimate", () => {
-  const items = [
-    tool("t1", 1, "fetch_runbook", '{"service":"db"}', "b".repeat(2000)),
-    chat("c2", 2, 1000),
-    tool("t2", 3, "fetch_runbook", '{"service":"db"}', "b".repeat(2000), { "error.type": "tool_error" }),
-  ];
-  const report = audit(items, 0.000002);
-  expect(report.measured.inputTokens).toBe(1000);
-  expect(report.measured.chats).toBe(1);
-  expect(report.measured.failedTools).toBe(1);
-  expect(report.measured.estWastedTokens).toBeGreaterThan(0);
-  expect(report.text).toContain("measured:");
-  expect(report.text).toContain("estimated waste:");
+test("checkout-429 retries and a single delivery add no estimated waste", () => {
+  const args = '{"service":"payment","query":"429"}';
+  const payload = "429 log line\n".repeat(14);
+  const attempts = [1, 2, 3, 4].map((attempt) =>
+    tool(`t${attempt}`, attempt + 1, "search_logs", args, attempt === 4 ? payload : "", {
+      "wastewatch.call_id": "c1",
+      "wastewatch.attempt": attempt,
+      ...(attempt < 4 ? { "error.type": "429" } : {}),
+    }),
+  );
+  const report = audit([chat("before", 1, 100), ...attempts, chat("after", 6, 100, { c1: payload })]);
+  expect(report.findings.map(({ pattern }) => pattern)).toEqual(["retry_storm", "failed_tool_loop"]);
+  expect(report.measured.failedTools).toBe(3);
+  expect(report.measured.estWastedTokens).toBe(0);
 });
 
-test("totals sum usage and cost across chat spans", () => {
+test("the audit shows usage coverage and only prints a share with full coverage", () => {
   const priced = chat("c1", 1, 100);
   priced.attributes["gen_ai.cost.total_tokens"] = 0.0001;
-  const items = [
-    priced,
-    chat("c2", 2, 200),
-    tool("t1", 3, "service_health", "{}", "x", { "wastewatch.cache_hit": "true" }),
-  ];
-  const result = totals(items);
-  expect(result.inputTokens).toBe(300);
-  expect(result.cacheHits).toBe(1);
-  expect(result.costUsd).toBeCloseTo(0.0001, 6);
+  const items = [priced, chat("c2", 2, 200), chat("c3", 3, 0)];
+  const complete = audit(items);
+  expect(complete.text).toContain("input 300 tokens from 3 of 3 model calls");
+  expect(complete.text).toContain("share: 0%");
+  const partial = audit([...items, chat("c4", 4, null)]);
+  expect(partial.measured).toMatchObject({ inputTokens: 300, chatsWithUsage: 3, chats: 4, costUsd: 0.0001 });
+  expect(partial.text).toContain("input 300 tokens from 3 of 4 model calls");
+  expect(partial.text).toContain("share: n/a");
 });
