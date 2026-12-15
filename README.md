@@ -93,7 +93,7 @@ is assumed through `WASTEWATCH_ASSUME_PRICE` the audit still calls the waste col
 | behaviour | v0 naive | v1 hardened | the span that proves it |
 | --- | --- | --- | --- |
 | identical read call | executed again, result resent | served from the run cache; the model gets a short reference | `wastewatch.cache_hit=true` |
-| rejected arguments | five identical rejection spans, no repair | one rejection, then a correction message | `error.type=invalid_tool_args` count, `wastewatch.repair_instruction` |
+| rejected arguments | the same rejected call repeated as five rejection spans, no correction | one rejection, then a correction instruction | `error.type=invalid_tool_args` count, `wastewatch.repair_instruction` |
 | repeated failure | 5 attempts before giving up | stops at 2 with a partial answer | `wastewatch.failure_count`, `wastewatch.stop_reason=loop` |
 | independent calls | serial | `Promise.all` | overlapping sibling spans |
 | provider 429 on a tool | 5 immediate attempts | 2 attempts, 500 ms apart | `wastewatch.attempt` |
@@ -125,9 +125,10 @@ estimated waste: <n> tokens (share: <n>% of measured input) · $<n> at $<n>/M in
   counted only for calls the table can price. It is never printed on the measured line.
 - **Estimated** = characters ÷ 4, and only for a tool result the trace shows was actually re-sent in
   a later model call that produced a response, charged once per turn. Each token is attributed to at
-  most one finding; retry storms and failed loops report attempts and time, not tokens. The report
-  prints `input N tokens from M of K model calls` so a partial usage sample cannot pass as a total,
-  and it prints the waste share only when every call reported usage.
+  most one finding; `retry_storm` prints attempts and elapsed time, `failed_tool_loop` prints failures
+  and the model calls between them, and neither adds a token estimate. The report prints
+  `input N tokens from M of K model calls` so a partial usage sample cannot pass as a total, and it
+  prints the waste share only when every call reported usage.
 
 ## Configuration
 
@@ -185,9 +186,9 @@ src/
 - **Bun needs manual instrumentation.** On Bun 1.4.5 the Sentry SDK cannot see the OpenAI client's
   diagnostics channel, so `openai` SDK auto-instrumentation yields only `http.client` spans. This
   repo instruments manually, which is also what makes the custom `wastewatch.*` attributes possible.
-- **Loops report counts, not time.** `retry_storm` and `failed_tool_loop` print the number of
-  attempts and the model calls between them; they add no token estimate, because a failed attempt
-  inside one batch never reaches the model.
+- **Loops are counted, not charged.** `retry_storm` reports the attempts and their elapsed time;
+  `failed_tool_loop` reports the failures and the model calls between them. Neither adds a token
+  estimate, because a failed attempt inside one batch never reaches the model.
 - **The keyless default endpoint is small.** Its anonymous tier paces callers and rejects a request
   as large as a full triage turn, which is a property of the endpoint, not of the agent.
 - **The ledger is not a receipt.** It records the span items the instrumentation produced, one per

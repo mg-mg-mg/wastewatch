@@ -23,7 +23,8 @@ run, WasteWatch re-reads the ledger of span items its instrumentation produced a
 finds — duplicate tool calls, retry storms, one oversized tool result resent on every turn, a call
 that keeps failing — into findings with the span ids that prove them. Those findings are what drove
 v0 → v1 in this repo. v0 is the agent as I first wrote it; v1 is the same agent after the audit.
-Same fixtures, same model, same prompt; the only variable is what the traces taught it.
+Same fixtures, the same requested model and the same starting prompt; the policy is chosen per run,
+so the returned model and the later history can differ.
 
 It runs on Bun 1.4.5 with `@sentry/bun` 11.27.0, instrumented manually, against any
 OpenAI-compatible chat endpoint.

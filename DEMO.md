@@ -88,4 +88,4 @@ Close on the summary table: input tokens, cost, wall time, failed tools.
 
 Record the screen at 1280x720, no audio needed if you caption each step. Keep the Sentry tab and the
 terminal visible in the same shot for the audit step, because that is the claim being made: the audit
-reads what Sentry received.
+reads the span items the SDK forwards to Sentry, and the Sentry tab shows that the same items arrived.

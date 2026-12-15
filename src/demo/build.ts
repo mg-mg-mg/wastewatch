@@ -27,8 +27,9 @@ function percentChange(before: number | null, after: number | null): string {
   if (before === null || after === null) return "n/a";
   if (before === after) return "unchanged";
   if (before <= 0) return "n/a";
-  const percent = Math.round((Math.abs(after - before) / before) * 100);
-  return `${percent === 0 ? "less than 1%" : `${percent}%`} ${after > before ? "more" : "less"}`;
+  const change = (Math.abs(after - before) / before) * 100;
+  const direction = after > before ? "more" : "less";
+  return change < 1 ? `less than 1% ${direction}` : `${Math.round(change)}% ${direction}`;
 }
 
 type SpanRow = { label: string; depth: number; start: number; width: number; tone: string; detail: string };

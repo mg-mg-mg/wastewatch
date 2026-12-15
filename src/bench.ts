@@ -99,7 +99,7 @@ export const ResultsSchema = z
     endpoint: z.string(),
     endpointFingerprint: z.string().optional(),
     temperature: z.number(),
-    assumedPriceUsdPerMillion: z.number().nonnegative().nullable().default(null),
+    assumedPriceUsdPerMillion: z.number().nonnegative().nullable().optional(),
     reps: z.number(),
     runs: z.array(RunSchema),
   })
@@ -263,7 +263,10 @@ export async function appendRun(input: RunRecord): Promise<Results> {
       previous.endpoint !== record.endpoint ||
       previous.endpointFingerprint !== fingerprint ||
       previous.temperature !== record.temperature ||
-      previous.assumedPriceUsdPerMillion !== assumedPriceUsdPerMillion
+      // A file written before the assumption was recorded has no provenance to compare; the
+      // merge adopts the current value. A recorded, different assumption is refused.
+      (previous.assumedPriceUsdPerMillion !== undefined &&
+        previous.assumedPriceUsdPerMillion !== assumedPriceUsdPerMillion)
     ) {
       throw new Error(
         "Benchmark configuration differs in model, endpoint, temperature, or assumed price. Delete bench/results.json to use a new configuration.",

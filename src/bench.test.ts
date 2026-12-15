@@ -168,7 +168,10 @@ test("benchmark compares fully metered pairs and refuses to merge different conf
       }),
     );
     const legacy = ResultsSchema.parse(await Bun.file("bench/results.json").json());
-    expect(legacy).toHaveProperty("assumedPriceUsdPerMillion", null);
+    // A file written before the assumption was recorded has unknown price provenance, so its
+    // paired dollars stay suppressed and a merge is refused rather than mixing two assumptions.
+    expect(legacy.assumedPriceUsdPerMillion).toBeUndefined();
+    expect(legacy.paired?.["v0-naive"].medianCostUsd ?? null).toBeNull();
     expect(legacy.summary["v0-naive"]).toMatchObject({ evidenceRuns: 1, meteredRuns: 0, medianInputTokens: null });
     expect(legacy.runs[0]?.chatsWithPrice).toBe(1);
     for (const run of [before1, unsent, before2, after2]) await appendRun(run);
@@ -193,8 +196,11 @@ test("benchmark compares fully metered pairs and refuses to merge different conf
     for (const [inputTokens, delta] of [
       [1_100, "10% more"],
       [1_001, "less than 1% more"],
+      // A change the rounded percentage would show as 1% is still below 1%.
+      [1_005, "less than 1% more"],
       [1_000, "unchanged"],
       [999, "less than 1% less"],
+      [991, "less than 1% less"],
       [900, "10% less"],
     ] as const) {
       await appendRun({ ...after2, inputTokens });
