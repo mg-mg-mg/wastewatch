@@ -107,35 +107,47 @@ handed to the SDK — and prints (shape shown; the numbers below are illustrativ
 ```
 WasteWatch audit
 spans: 21 · model calls: 5 · tool calls: 6 (failed 4, cache hits 0)
-measured: input 12,431 tokens · output 812 tokens · cost $0.030382
-estimated waste: 4,180 tokens (34% of measured input) · $0.009390
+measured: input 12,431 tokens from 5 of 5 model calls · output 812 tokens
+calculated: cost $0.030382 from published per-million prices for 5 of 5 model calls
+estimated waste: 46 tokens (share: n/a) · $0.000092 at $2/M input tokens
 
-1. [failed_tool_loop] 1,842 tokens est.
-   search_logs failed 5 times with the same error over 0s, and 2 model call(s) ran between the first and last failure.
+1. [duplicate_tool_call] 46 tokens est.
+   search_logs was called again with identical arguments. Its result of 46 estimated tokens appeared in 1 later model call(s).
    spans: 6f2a..., 91bc...
+2. [retry_storm] 0 tokens est.
+   search_logs had 2 consecutive failed attempts during retries, adding 500 ms of wall time.
+   spans: 91bc..., 3d4e...
 ```
 
 - **Measured** = `gen_ai.usage.*` from the spans, counted only from calls that reported it.
+- **Calculated** = money from the published per-million price table for the model the endpoint named,
+  counted only for calls the table can price. It is never printed on the measured line.
 - **Estimated** = characters ÷ 4, and only for a tool result the trace shows was actually re-sent in
-  a later model call. Each token is attributed to at most one finding; retry storms and failed loops
-  report attempts and time, not tokens. The report prints `input N tokens from M of K model calls`
-  so a partial usage sample cannot pass as a total, and it prints the waste share only when every
-  call reported usage.
+  a later model call that produced a response, charged once per turn. Each token is attributed to at
+  most one finding; retry storms and failed loops report attempts and time, not tokens. The report
+  prints `input N tokens from M of K model calls` so a partial usage sample cannot pass as a total,
+  and it prints the waste share only when every call reported usage.
 
 ## Configuration
 
 | variable | default | meaning |
 | --- | --- | --- |
-| `SENTRY_DSN` | empty | your Sentry project. Empty = ledger-only, nothing leaves the machine |
+| `SENTRY_DSN` | empty | your Sentry project. Empty = ledger-only local capture |
 | `WASTEWATCH_BASE_URL` | `https://text.pollinations.ai/openai` | any OpenAI-compatible chat endpoint |
 | `WASTEWATCH_MODEL` | `openai-fast` | model id sent to that endpoint |
 | `WASTEWATCH_API_KEY` | empty | bearer token when the endpoint needs one |
 | `WASTEWATCH_TEMPERATURE` | `0.2` | sampling temperature |
-| `WASTEWATCH_ASSUME_PRICE` | unset | prices unknown models at $2/$6 per million so cost can still be compared; every such number is labelled an estimate |
+| `WASTEWATCH_ASSUME_PRICE` | unset | USD per million **input** tokens for a model with no published price; output is priced at 3× that. The span is marked `gen_ai.cost.assumed=true` and the audit uses the same input rate for its waste dollar figure |
 | `WASTEWATCH_MIN_INTERVAL_MS` | `0` | minimum spacing between model calls, for endpoints that rate-limit anonymous callers |
+| `WASTEWATCH_RUN_TIMEOUT_MS` | `300000` | wall-clock deadline for one benchmark cell, so an uncapped v0 run cannot stall the matrix |
 
-The default endpoint needs no key, which is why it is the default: `bun run bench` works on a fresh
-machine with no signup. Point `WASTEWATCH_BASE_URL` at any provider for a stronger model.
+The default endpoint needs no key, which is why it is the default. That only holds for a short
+prompt: its anonymous tier rejects a request as large as this agent's system prompt and runbook, so
+for a real benchmark point `WASTEWATCH_BASE_URL` at a provider with a key.
+
+`bun run bench` writes `bench/results.json`, and `bun run cell` merges one run into it. A merge is
+refused when the file already holds a different model, endpoint or temperature, so a resumed
+benchmark cannot mix two configurations.
 
 ## Results
 

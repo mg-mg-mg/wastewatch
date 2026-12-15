@@ -2,7 +2,7 @@ import * as Sentry from "@sentry/bun";
 import { z } from "zod";
 import { ToolError, tools, type Call, type State, type ToolResult } from "../agent/tools.ts";
 import { ModelError, type Message, type Reply, type Request } from "../model/client.ts";
-import { costUsd } from "./cost.ts";
+import { costUsd, priceFor } from "./cost.ts";
 
 type AgentOutcome = { answer: string; stop: string };
 type Work<T> = (span: Sentry.Span) => Promise<T>;
@@ -171,9 +171,14 @@ export function withChatSpan(state: State, request: Request, work: Work<Reply>, 
           "gen_ai.usage.input_tokens": reply.usage.input,
           "gen_ai.usage.output_tokens": reply.usage.output,
         });
-        const cost = costUsd(reply.model, reply.usage);
-        if (cost === null) span.setAttribute("wastewatch.coverage_missing", "price");
-        else span.setAttribute("gen_ai.cost.total_tokens", cost);
+        const price = priceFor(reply.model);
+        const cost = costUsd(reply.model, reply.usage, price);
+        if (cost === null) {
+          span.setAttribute("wastewatch.coverage_missing", "price");
+        } else {
+          span.setAttribute("gen_ai.cost.total_tokens", cost);
+          if (price?.assumed) span.setAttribute("gen_ai.cost.assumed", true);
+        }
       }
       return reply;
     },

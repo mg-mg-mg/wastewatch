@@ -1,7 +1,7 @@
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { audit } from "../audit/report.ts";
-import { ResultsSchema, type RunRecord } from "../bench.ts";
+import { isMeteredRun, ResultsSchema, summarize, type RunRecord } from "../bench.ts";
 import { readLedger, type Item } from "../telemetry/ledger.ts";
 
 function escapeHtml(value: string): string {
@@ -76,16 +76,17 @@ function waterfall(items: readonly Item[], title: string): string {
   return `<section><h3>${escapeHtml(title)}</h3><div class="waterfall">${bars}</div></section>`;
 }
 
-function pickPair(runs: readonly RunRecord[]): [RunRecord, RunRecord] | [] {
-  const evidence = runs.filter((run) => run.completed && run.sent);
-  for (const before of evidence) {
+function meteredPairs(runs: readonly RunRecord[]): [RunRecord, RunRecord][] {
+  const metered = runs.filter(isMeteredRun);
+  const pairs: [RunRecord, RunRecord][] = [];
+  for (const before of metered) {
     if (before.mode !== "v0-naive") continue;
-    const after = evidence.find(
+    const after = metered.find(
       (run) => run.mode === "v1-hardened" && run.fixtureId === before.fixtureId && run.repetition === before.repetition,
     );
-    if (after !== undefined) return [before, after];
+    if (after !== undefined) pairs.push([before, after]);
   }
-  return [];
+  return pairs;
 }
 
 function findingsBlock(text: string): string {
@@ -96,27 +97,38 @@ export async function buildDemo(): Promise<string> {
   const raw: unknown = await Bun.file(join("bench", "results.json")).json();
   const results = ResultsSchema.parse(raw);
   const fixtureCount = new Set(results.runs.map((run) => run.fixtureId)).size;
-  const [naive, hardened] = pickPair(results.runs);
-  const v0 = results.summary["v0-naive"];
-  const v1 = results.summary["v1-hardened"];
+  const pairs = meteredPairs(results.runs);
+  const [naive, hardened] = pairs[0] ?? [];
+  const paired = summarize(pairs.flat());
+  const v0 = paired["v0-naive"];
+  const v1 = paired["v1-hardened"];
+  const allV0 = results.summary["v0-naive"];
+  const allV1 = results.summary["v1-hardened"];
   const saving =
     v0.medianInputTokens !== null && v1.medianInputTokens !== null && v0.medianInputTokens > 0
       ? Math.round((1 - v1.medianInputTokens / v0.medianInputTokens) * 100)
       : null;
+  const inputDelta = saving === null ? "n/a" : `${Math.abs(saving)}% ${saving < 0 ? "more" : "less"}`;
 
   const cards = [
-    [
-      "Input tokens / run (median)",
-      num(v0.medianInputTokens),
-      num(v1.medianInputTokens),
-      saving === null ? "" : `${saving}% less`,
-    ],
+    ["Input tokens / run (median)", num(v0.medianInputTokens), num(v1.medianInputTokens), inputDelta],
     ["Cost / run (median)", usd(v0.medianCostUsd), usd(v1.medianCostUsd), ""],
     ["Wall time / run (median)", ms(v0.medianWallMs), ms(v1.medianWallMs), ""],
-    ["Completed runs with flushed traces", String(v0.evidenceRuns), String(v1.evidenceRuns), ""],
-    ["Incomplete runs", String(v0.failedRuns), String(v1.failedRuns), ""],
-    ["Failed tool calls", String(v0.totalFailedTools), String(v1.totalFailedTools), ""],
-    ["Cache hits", String(v0.totalCacheHits), String(v1.totalCacheHits), ""],
+    ["Completed runs with flushed traces", String(allV0.evidenceRuns), String(allV1.evidenceRuns), ""],
+    ["Fully metered runs", String(allV0.meteredRuns), String(allV1.meteredRuns), ""],
+    ["Incomplete runs", String(allV0.failedRuns), String(allV1.failedRuns), ""],
+    [
+      "Failed tool calls",
+      num(pairs.length === 0 ? null : v0.totalFailedTools),
+      num(pairs.length === 0 ? null : v1.totalFailedTools),
+      "",
+    ],
+    [
+      "Cache hits",
+      num(pairs.length === 0 ? null : v0.totalCacheHits),
+      num(pairs.length === 0 ? null : v1.totalCacheHits),
+      "",
+    ],
     ["Answer facts matched (median)", num(v0.medianMatched), num(v1.medianMatched), ""],
   ]
     .map(
@@ -126,7 +138,7 @@ export async function buildDemo(): Promise<string> {
     .join("\n");
 
   let examples =
-    "<h2>Example traces</h2><p>No completed pair with flushed traces is available for the same fixture and repetition.</p>";
+    "<h2>Example traces</h2><p>No fully metered pair is available for the same fixture and repetition.</p>";
   if (naive !== undefined && hardened !== undefined) {
     const [naiveItems, hardenedItems] = await Promise.all([readLedger(naive.runId), readLedger(hardened.runId)]);
     examples = `
@@ -185,13 +197,14 @@ code{background:#0b0d13;border:1px solid #232734;border-radius:5px;padding:1px 5
 <p class="lede">WasteWatch triages a log incident with four tools and audits the span envelopes recorded by the SDK transport. The benchmark grid covers ${fixtureCount} ${fixtureCount === 1 ? "fixture" : "fixtures"} × 2 modes × ${results.reps} ${results.reps === 1 ? "repetition" : "repetitions"}. The report includes ${results.runs.length} recorded runs.</p>
 
 <div class="hero">
-  <div><span>Input tokens / run</span><b>${saving === null ? "n/a" : `${saving}%`}</b><span>v0 → v1 median</span></div>
+  <div><span>Input tokens / run</span><b>${inputDelta}</b><span>v0 → v1 median</span></div>
   <div><span>Cost / run</span><b>${usd(v1.medianCostUsd)}</b><span>v1 median (${escapeHtml(usd(v0.medianCostUsd))} in v0)</span></div>
   <div><span>Wall time / run</span><b>${ms(v1.medianWallMs)}</b><span>v1 median (${escapeHtml(ms(v0.medianWallMs))} in v0)</span></div>
-  <div><span>Failed tool calls</span><b>${v1.totalFailedTools}</b><span>v1 total (${v0.totalFailedTools} in v0)</span></div>
+  <div><span>Failed tool calls</span><b>${num(pairs.length === 0 ? null : v1.totalFailedTools)}</b><span>v1 total (${num(pairs.length === 0 ? null : v0.totalFailedTools)} in v0)</span></div>
 </div>
 
 <h2>What the traces showed</h2>
+<p>Comparison uses ${pairs.length} fully metered ${pairs.length === 1 ? "pair" : "pairs"} with completed runs and flushed traces.</p>
 <table>
 <tr><th>Metric</th><th>v0 naive</th><th>v1 hardened</th><th></th></tr>
 ${cards}

@@ -13,6 +13,7 @@ function chat(spanId: string, start: number, inputTokens: number | null, results
     start_timestamp: start,
     end_timestamp: start + 1,
     attributes: {
+      "gen_ai.response.model": "test-model",
       ...(inputTokens === null ? {} : { "gen_ai.usage.input_tokens": inputTokens, "gen_ai.usage.output_tokens": 5 }),
       "gen_ai.input.messages": JSON.stringify([
         {
@@ -72,11 +73,39 @@ test("duplicates charge only chats that carried the repeated call's result", () 
   expect(findings[0]).toMatchObject({ span_ids: ["t1", "t2"], tokens_wasted_est: 3 * estimateTokens(payload) });
   expect(findings[1]).toMatchObject({ span_ids: ["t1", "t3"], tokens_wasted_est: 0 });
   expect(findings[1]?.sentence).toContain("repeat cost no model tokens");
-  const report = audit(items);
+  const report = audit(items, 2 / 1_000_000);
   expect(report.findings.filter(({ pattern }) => pattern === "context_bloat")).toMatchObject([
     { span_ids: ["t1", "c1"], tokens_wasted_est: 4 * estimateTokens(payload) },
   ]);
   expect(report.measured.estWastedTokens).toBe(7 * estimateTokens(payload));
+  expect(report.text).toContain(
+    "estimated waste: 700 tokens (share: 54% of measured input) · $0.001400 at $2/M input tokens",
+  );
+});
+
+test("a failed repeat of a successful tool call is not a duplicate", () => {
+  const failed = { ...tool("t2", 2, "search_logs", "{}", "Tool search_logs failed: 429"), status: "error" };
+  expect(duplicateToolCalls([tool("t1", 1, "search_logs", "{}", "logs"), failed])).toHaveLength(0);
+});
+
+test("a duplicate result is charged once per responding model turn", () => {
+  const payload = "log lines";
+  const repeats = [tool("t1", 1, "search_logs", "{}", payload), tool("t2", 2, "search_logs", "{}", payload)];
+  const failed = chat("c1", 3, null, { t2: payload });
+  failed.status = "error";
+  delete failed.attributes["gen_ai.response.model"];
+  expect(duplicateToolCalls([...repeats, failed])).toMatchObject([{ tokens_wasted_est: 0 }]);
+
+  const first = chat("c2", 4, 100, { t2: payload });
+  delete first.attributes["gen_ai.response.model"];
+  first.attributes["gen_ai.output.messages"] = "[]";
+  const second = chat("c3", 5, 100, { t2: payload });
+  first.attributes["wastewatch.turn"] = 3;
+  second.attributes["wastewatch.turn"] = 3;
+  expect(duplicateToolCalls([...repeats, first])).toMatchObject([{ tokens_wasted_est: estimateTokens(payload) }]);
+  expect(duplicateToolCalls([...repeats, first, second])).toMatchObject([
+    { tokens_wasted_est: estimateTokens(payload) },
+  ]);
 });
 
 test("boolean cache hits are counted and skipped as duplicates", () => {
@@ -127,15 +156,20 @@ test("retry storms group only consecutive failed retries of the same call", () =
 test("context bloat uses the next chat's usage and counts only verified copies after first delivery", () => {
   const payload = "b".repeat(2000);
   const source = tool("t1", 1, "fetch_runbook", '{"service":"db"}', payload);
+  const failed = chat("failed", 1.5, null, { t1: payload });
+  delete failed.attributes["gen_ai.response.model"];
   const next = chat("c1", 2, 1000, { t1: payload });
   const later = chat("c2", 3, 2000, { t1: payload });
+  later.attributes["wastewatch.turn"] = 3;
+  const retry = { ...later, span_id: "retry" };
   const findings = contextBloat([later, source, chat("c3", 4, 1200), next]);
   expect(findings).toHaveLength(1);
   expect(findings[0]).toMatchObject({ span_ids: ["t1", "c1"], tokens_wasted_est: 500 });
+  expect(contextBloat([source, failed, next, later, retry])).toEqual(findings);
   expect(contextBloat([source, chat("c0", 1.5, 2000), next, later])).toHaveLength(0);
 });
 
-test("a reference requires its own response in a later chat", () => {
+test("a bare reference requires its own response and an existing source tool span", () => {
   const reference = "cached: same result as call c1 (3184 chars)";
   const hit = tool("t2", 2, "fetch_runbook", "{}", reference, {
     "wastewatch.call_id": "c2",
@@ -145,19 +179,23 @@ test("a reference requires its own response in a later chat", () => {
   const items = [
     hit,
     chat("c3", 3, 20, { c1: "original result", c2: reference }),
-    chat("c4", 4, 20, { c1: "original result" }),
+    chat("c4", 4, 20, { c1: "c1" }),
     chat("c5", 5, 20, { c2: "c1" }),
   ];
-  expect(contextBloat(items)).toMatchObject([{ tokens_wasted_est: estimateTokens(reference) }]);
+  expect(contextBloat(items)).toHaveLength(0);
+  const source = tool("t1", 1, "fetch_runbook", "{}", "original result", { "wastewatch.call_id": "c1" });
+  expect(contextBloat([source, ...items])).toMatchObject([{ tokens_wasted_est: estimateTokens(reference) }]);
 });
 
-test("flat serialized chat inputs also carry escaped result text", () => {
+test("flat and unparseable chat inputs cannot prove delivery of escaped result text", () => {
   const payload = 'log "429"\n'.repeat(40);
   const source = tool("t1", 1, "search_logs", "{}", payload);
   const first = chat("c1", 2, 200);
   first.attributes["gen_ai.input.messages"] = JSON.stringify([{ role: "tool", content: payload }]);
-  const second = { ...first, span_id: "c2", start_timestamp: 3, end_timestamp: 4 };
-  expect(contextBloat([source, first, second])[0]?.tokens_wasted_est).toBe(estimateTokens(payload));
+  const second = chat("c2", 3, 200);
+  second.attributes["gen_ai.input.messages"] = `${first.attributes["gen_ai.input.messages"]}invalid`;
+  const delivered = chat("c3", 4, 200, { t1: payload });
+  expect(contextBloat([source, first, second, delivered])).toHaveLength(0);
 });
 
 test("indistinguishable tool spans cannot both claim the same response", () => {
@@ -203,6 +241,7 @@ test("checkout-429 retries and a single delivery add no estimated waste", () => 
 
 test("the audit shows usage coverage and only prints a share with full coverage", () => {
   const priced = chat("c1", 1, 100);
+  priced.attributes["gen_ai.response.model"] = "gpt-4.1";
   priced.attributes["gen_ai.cost.total_tokens"] = 0.0001;
   const items = [priced, chat("c2", 2, 200), chat("c3", 3, 0)];
   const complete = audit(items);
@@ -210,6 +249,12 @@ test("the audit shows usage coverage and only prints a share with full coverage"
   expect(complete.text).toContain("share: 0%");
   const partial = audit([...items, chat("c4", 4, null)]);
   expect(partial.measured).toMatchObject({ inputTokens: 300, chatsWithUsage: 3, chats: 4, costUsd: 0.0001 });
-  expect(partial.text).toContain("input 300 tokens from 3 of 4 model calls");
-  expect(partial.text).toContain("share: n/a");
+  expect(partial.text.split("\n").slice(2, 5)).toEqual([
+    "measured: input 300 tokens from 3 of 4 model calls · output 15 tokens",
+    "calculated: cost $0.000100 from published per-million prices for 1 of 4 model calls",
+    "estimated waste: 0 tokens (share: n/a)",
+  ]);
+  const unknown = chat("c5", 5, 100);
+  unknown.attributes["gen_ai.cost.total_tokens"] = 0.0002;
+  expect(audit([unknown]).text).toContain("\ncalculated: cost n/a\n");
 });

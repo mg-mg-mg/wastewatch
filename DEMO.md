@@ -44,9 +44,11 @@ In Sentry **Traces**, open the same run:
 1. The same `execute_tool search_logs` call appears more than once with identical arguments — the
    same log lines fetched again, and the result re-sent on later turns.
 2. The rate-limited call is tried again immediately: `error.type=429` on consecutive attempts with
-   `wastewatch.attempt` 1..5 and no delay between them.
+   `wastewatch.attempt` 1..4 (the fixture injects three failures, so v0 succeeds on the fourth
+   attempt and v1 gives up after two).
 3. The `fetch_runbook` span returns 3–4 KB, and every later `chat` span's input tokens stay high: the
-   whole runbook is in context for the rest of the run.
+   whole runbook is in context for the rest of the run. Whether this becomes a `context_bloat`
+   finding depends on the 40% share rule, so read the audit instead of assuming it.
 4. Tool Errors widget: the failing tool count for v0.
 
 ## 1:40 - 2:20 · the audit
@@ -57,8 +59,8 @@ Terminal:
 bun run audit --run <v0 runId>
 ```
 
-Read the four lines that matter: measured input tokens, measured cost, the waste estimate, and the
-first finding with its span ids. Say the sentence on screen: *"This is the same envelope Sentry
+Read the four lines that matter: measured input tokens with its coverage, calculated cost, the waste
+estimate, and the first finding with its span ids. Say the sentence on screen: *"This is the same envelope Sentry
 received — the audit is not a second logging path."*
 
 ## 2:20 - 3:00 · what changed (v1)

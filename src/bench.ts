@@ -16,6 +16,10 @@ function endpointOrigin(baseUrl: string): string {
   return url?.protocol === "http:" || url?.protocol === "https:" ? url.origin : "unknown";
 }
 
+function endpointFingerprint(baseUrl: string): string {
+  return Bun.CryptoHasher.hash("sha256", baseUrl.replace(/\/+$/u, ""), "hex");
+}
+
 const RunSchema = z
   .object({
     runId: z.string(),
@@ -25,12 +29,14 @@ const RunSchema = z
     startedAt: z.string(),
     model: z.string(),
     endpoint: z.string().transform(endpointOrigin),
+    endpointFingerprint: z.string().optional(),
     temperature: z.number(),
     stop: z.string(),
     sent: z.boolean().default(false),
     completed: z.boolean().optional(),
     turns: z.number(),
     chats: z.number(),
+    chatsWithUsage: z.int().nonnegative().default(0),
     tools: z.number(),
     failedTools: z.number(),
     cacheHits: z.number(),
@@ -63,6 +69,7 @@ export type RunRecord = z.infer<typeof RunSchema>;
 export type ModeSummary = {
   runs: number;
   evidenceRuns: number;
+  meteredRuns: number;
   failedRuns: number;
   medianInputTokens: number | null;
   medianOutputTokens: number | null;
@@ -80,12 +87,18 @@ export const ResultsSchema = z
   .object({
     generatedAt: z.string(),
     model: z.string(),
-    endpoint: z.string().transform(endpointOrigin),
+    endpoint: z.string(),
+    endpointFingerprint: z.string().optional(),
     temperature: z.number(),
     reps: z.number(),
     runs: z.array(RunSchema),
   })
-  .transform((results) => ({ ...results, summary: summarize(results.runs) }));
+  .transform((results) => ({
+    ...results,
+    endpoint: endpointOrigin(results.endpoint),
+    endpointFingerprint: results.endpointFingerprint ?? endpointFingerprint(results.endpoint),
+    summary: summarize(results.runs),
+  }));
 
 export type Results = z.infer<typeof ResultsSchema>;
 
@@ -140,6 +153,10 @@ export async function runOne(
 
   const policy = mode === "v0-naive" ? NAIVE : HARDENED;
   const wallStart = performance.now();
+  const timeoutMs = Number(process.env.WASTEWATCH_RUN_TIMEOUT_MS);
+  const signal = AbortSignal.timeout(
+    Number.isInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 2_147_483_647 ? timeoutMs : 300_000,
+  );
   let outcome: Outcome | undefined;
   let failure: string | null = null;
   try {
@@ -153,14 +170,17 @@ export async function runOne(
           temperature: options.temperature,
           messages: [],
         },
-        signal: new AbortController().signal,
+        signal,
       },
       policy,
-      { chat: (request) => chatComplete(request, AbortSignal.timeout(120_000)) },
+      {
+        chat: (request, runSignal) => chatComplete(request, AbortSignal.any([runSignal, AbortSignal.timeout(120_000)])),
+      },
     );
   } catch (error) {
-    failure =
-      error instanceof ModelError
+    failure = signal.aborted
+      ? "ModelError aborted"
+      : error instanceof ModelError
         ? `ModelError ${error.kind}${error.kind === "http" && error.status !== undefined ? ` ${error.status}` : ""}`
         : "Run failed";
   }
@@ -181,12 +201,14 @@ export async function runOne(
     startedAt,
     model: options.model,
     endpoint: endpointOrigin(options.baseUrl),
+    endpointFingerprint: endpointFingerprint(options.baseUrl),
     temperature: options.temperature,
     stop: failure === null ? (outcome?.stop ?? "error") : "error",
     completed: outcome?.stop === "final" && failure === null,
     sent,
-    turns: outcome?.turns ?? 0,
+    turns: outcome?.turns ?? new Set(chats.map(({ attributes }) => attributes["wastewatch.turn"])).size,
     chats: measured.chats,
+    chatsWithUsage: measured.chatsWithUsage,
     tools: measured.tools,
     failedTools: measured.failedTools,
     cacheHits: measured.cacheHits,
@@ -218,11 +240,22 @@ export async function runOne(
 /** Merge one run into bench/results.json without losing earlier cells. */
 export async function appendRun(input: RunRecord): Promise<Results> {
   const record = RunSchema.parse(input);
+  const fingerprint = record.endpointFingerprint ?? endpointFingerprint(input.endpoint);
   const path = join("bench", "results.json");
   const runs: RunRecord[] = [];
   const file = Bun.file(path);
   if (await file.exists()) {
     const previous = ResultsSchema.parse(await file.json());
+    if (
+      previous.model !== record.model ||
+      previous.endpoint !== record.endpoint ||
+      previous.endpointFingerprint !== fingerprint ||
+      previous.temperature !== record.temperature
+    ) {
+      throw new Error(
+        "Benchmark configuration differs in model, endpoint, or temperature. Delete bench/results.json to use a new configuration.",
+      );
+    }
     runs.push(
       ...previous.runs.filter(
         (run) =>
@@ -235,6 +268,7 @@ export async function appendRun(input: RunRecord): Promise<Results> {
     generatedAt: new Date().toISOString(),
     model: record.model,
     endpoint: record.endpoint,
+    endpointFingerprint: fingerprint,
     temperature: record.temperature,
     reps: Math.max(...runs.map((run) => run.repetition)),
     summary: summarize(runs),
@@ -245,17 +279,23 @@ export async function appendRun(input: RunRecord): Promise<Results> {
   return results;
 }
 
+export function isMeteredRun(run: RunRecord): boolean {
+  return run.completed && run.sent && run.chats > 0 && run.chatsWithUsage === run.chats;
+}
+
 export function summarize(runs: readonly RunRecord[]): Record<Mode, ModeSummary> {
   const build = (mode: Mode): ModeSummary => {
     const modeRuns = runs.filter((run) => run.mode === mode);
     const group = modeRuns.filter((run) => run.completed && run.sent);
+    const metered = modeRuns.filter(isMeteredRun);
     return {
       runs: modeRuns.length,
       evidenceRuns: group.length,
+      meteredRuns: metered.length,
       failedRuns: modeRuns.filter((run) => !run.completed).length,
-      medianInputTokens: median(group.map((run) => run.inputTokens)),
+      medianInputTokens: median(metered.map((run) => run.inputTokens)),
       medianOutputTokens: median(group.map((run) => run.outputTokens)),
-      medianCostUsd: median(group.filter((run) => run.costUsd !== null).map((run) => run.costUsd ?? 0)),
+      medianCostUsd: median(metered.flatMap((run) => (run.costUsd === null ? [] : [run.costUsd]))),
       medianWallMs: median(group.map((run) => run.wallMs)),
       p95ChatMs: percentile(
         group.flatMap((run) => run.chatDurationsMs),
@@ -284,6 +324,7 @@ export async function bench(options: BenchOptions): Promise<Results> {
     generatedAt: new Date().toISOString(),
     model: options.model,
     endpoint: endpointOrigin(options.baseUrl),
+    endpointFingerprint: endpointFingerprint(options.baseUrl),
     temperature: options.temperature,
     reps: options.reps,
     summary: summarize(runs),

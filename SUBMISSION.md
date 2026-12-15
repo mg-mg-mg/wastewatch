@@ -31,7 +31,8 @@ OpenAI-compatible chat endpoint.
 ## Demo
 
 - Demo page (static HTML, no login, no server): ⟦DEMO_LINK⟧
-- Reproduce locally: `bun install && bun run bench && bun run demo`
+- Reproduce locally: `bun install && bun run bench && bun run demo` (the benchmark needs
+  `WASTEWATCH_BASE_URL` / `WASTEWATCH_API_KEY` pointing at an endpoint that accepts a 3–4 KB prompt)
 
 ## Code
 
@@ -48,7 +49,8 @@ Sentry's [documented manual contract](https://docs.sentry.io/platforms/javascrip
 and confirmed the spans land in my project (`mg-agent-lab` / `wastewatch`) — including the
 Conversations replay, where the spike conversation opens with its input and output messages.
 
-Every run produces three span shapes:
+Every run produces an `invoke_agent` span and at least one chat span; a run that calls a tool also
+produces `execute_tool` spans:
 
 - `invoke_agent wastewatch` (`gen_ai.invoke_agent`) wraps the run and carries the incident as
   `gen_ai.input.messages` and the final answer as `gen_ai.output.messages`.
@@ -65,7 +67,6 @@ Every run produces three span shapes:
 Every span carries `gen_ai.conversation.id` = the run id, so one incident replays as one conversation
 with its messages and tool calls attached, and `wastewatch.run_id` / `wastewatch.mode` so a v0 run and
 a v1 run of the same fixture can be compared side by side.
-
 Token usage is never estimated: `gen_ai.usage.*` is the provider's own `usage` object. Cost is
 calculated from a per-million-token table in the repo, so I label it calculated; when a price has to
 be assumed, the number is labelled an assumption instead of being passed off as measured.
@@ -75,17 +76,24 @@ be assumed, the number is labelled an assumption instead of being passed off as 
 **1. How it performs.** ⟦PERF — medians over ⟦REPS⟧ reps × 3 fixtures, from `bench/results.json`:
 wall time, input tokens, calculated cost, matched answer facts, v0 vs v1.⟧
 
-**2. What went wrong in v0.** Four signatures, all visible in the waterfall:
+**2. What went wrong in v0.** These are the four waste shapes the audit is built to find, and the
+ones the shipped fixtures exercise:
 
-- `execute_tool search_logs` called twice with identical arguments in one run; the same result is
-  sent to the model again (finding: `duplicate_tool_call`, with both span ids).
+- The same `execute_tool search_logs` call with identical arguments more than once in a run; the
+  result is sent to the model again on a later turn (finding: `duplicate_tool_call`, with both span
+  ids and only the verified re-sends charged).
 - `execute_tool fetch_runbook` returns a 3–4 KB runbook that stays in the conversation, so every
-  later `chat` span pays for it again (finding: `context_bloat`).
-- The fixture's 429 answer is retried by the tool loop with no delay, so v0 burns five attempts on
-  the same failure (finding: `retry_storm` — reported as attempts and wall time, not as tokens,
-  because a failed attempt inside one batch never reaches the model).
-- An injected malformed argument is repeated unchanged; v0 has no repair instruction (finding:
-  `failed_tool_loop`).
+  later `chat` span carries it again (finding: `context_bloat`, reported when the result is at least
+  40% of the following request and is re-sent after its first delivery).
+- The fixture answers a tool call with 429. v0 tries five times with no delay, so three injected
+  failures are answered by three immediate retries before the call succeeds on the fourth attempt
+  (finding: `retry_storm` — reported as attempts and wall time, not tokens, because a failed attempt
+  inside one batch never reaches the model).
+- An injected malformed argument is sent again unchanged on every later attempt; v0 has no repair
+  instruction (finding: `failed_tool_loop`).
+
+Which of these appear in a real run depends on the model's own choices, so the post will quote the
+findings from the two run ids it links, not from this list.
 
 **3. How the audit shaped v1.** Each change below is traceable to a span:
 
@@ -113,7 +121,8 @@ total.
 - **Conversations.** One run is one conversation; the title comes from the incident text, so a
   reviewer can open the failing run and read the tool calls in order.
 - **Broken tool calls.** The fixture injects one malformed argument. v0 turns it into five identical
-  red spans, v1 into one rejection and a repair turn; the Tool Errors widget shows the difference
-  without reading logs.
+  red spans in one turn, v1 into one rejection and a repair turn; the Tool Errors widget shows the
+  difference without reading logs.
 - **Wasted tokens.** The audit prints the estimated wasted tokens beside the measured input, names
-  the span ids, and separates the two labels so an estimate can never be read as a measurement.
+  the span ids, and separates measured tokens, calculated cost and the estimate so the three can
+  never be read as each other.

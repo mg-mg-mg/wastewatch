@@ -11,11 +11,15 @@ export const PRICES: Readonly<Partial<Record<string, Prices>>> = {
   "gpt-4.1": { input: 2, output: 8 },
 };
 
-// With WASTEWATCH_ASSUME_PRICE set, estimate unknown models at $2 input and $6 output per million.
-const FALLBACK: Prices = { input: 2, output: 6 };
+export function priceFor(model?: string): (Prices & { assumed: boolean }) | null {
+  const published = model !== undefined && Object.hasOwn(PRICES, model) ? PRICES[model] : undefined;
+  if (published !== undefined) return { ...published, assumed: false };
 
-export function costUsd(model: string, usage: Usage): number | null {
-  const known = Object.hasOwn(PRICES, model) ? PRICES[model] : undefined;
-  const price = known ?? (process.env.WASTEWATCH_ASSUME_PRICE === undefined ? undefined : FALLBACK);
-  return price ? (usage.input * price.input + usage.output * price.output) / 1_000_000 : null;
+  const input = Number(process.env.WASTEWATCH_ASSUME_PRICE?.trim() || NaN);
+  const output = input * 3;
+  return Number.isFinite(output) && input >= 0 ? { input, output, assumed: true } : null;
+}
+
+export function costUsd(model: string, usage: Usage, price = priceFor(model)): number | null {
+  return price === null ? null : (usage.input * price.input + usage.output * price.output) / 1_000_000;
 }

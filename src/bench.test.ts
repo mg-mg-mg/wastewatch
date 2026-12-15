@@ -3,10 +3,15 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Sentry from "@sentry/bun";
-import { appendRun, loadFixturesFor, runOne, summarize } from "./bench.ts";
+import { appendRun, bench, loadFixturesFor, ResultsSchema, runOne, summarize } from "./bench.ts";
 import { buildDemo } from "./demo/build.ts";
+import { readLedger } from "./telemetry/ledger.ts";
 
-test("benchmark keeps failed or unflushed runs out of summaries and pairs demo traces by repetition", async () => {
+function stubFetch(implementation: (...args: Parameters<typeof fetch>) => Promise<Response>): typeof fetch {
+  return Object.assign(implementation, { preconnect: () => undefined });
+}
+
+test("benchmark compares fully metered pairs and refuses to merge different configurations", async () => {
   const [fixture] = loadFixturesFor("checkout-429");
   if (fixture === undefined) throw new Error("fixture required");
   const options = {
@@ -21,25 +26,35 @@ test("benchmark keeps failed or unflushed runs out of summaries and pairs demo t
   const directory = await mkdtemp(join(tmpdir(), "wastewatch-test-"));
   process.chdir(directory);
   const fetch = spyOn(globalThis, "fetch");
-  const stub = (reply: () => Response) =>
-    Object.assign(() => Promise.resolve(reply()), { preconnect: () => undefined });
-  const success = () =>
+  const previousPrice = process.env.WASTEWATCH_ASSUME_PRICE;
+  const stub = (reply: () => Response) => stubFetch(() => Promise.resolve(reply()));
+  const success = (input: number | null = 100) =>
     Response.json({
       model: "test-model",
       choices: [{ message: { content: '{"action":"final","answer":"done"}' }, finish_reason: "stop" }],
-      usage: { prompt_tokens: 100, completion_tokens: 10 },
+      ...(input === null ? {} : { usage: { prompt_tokens: input, completion_tokens: 10 } }),
     });
   try {
+    process.env.WASTEWATCH_ASSUME_PRICE = "1.25";
     fetch.mockImplementation(stub(success));
     const before1 = await runOne(fixture, "v0-naive", 1, options);
     const previousClient = Sentry.getClient();
-    expect(before1).toMatchObject({ sent: true, completed: true, chats: 1, endpoint: "https://api.groq.com" });
+    expect(before1).toMatchObject({
+      sent: true,
+      completed: true,
+      chats: 1,
+      chatsWithUsage: 1,
+      endpoint: "https://api.groq.com",
+    });
+    expect(before1.costUsd).toBe(0.0001625);
+    const chat = (await readLedger(before1.runId)).find(({ op }) => op === "gen_ai.chat");
+    expect(chat?.attributes["gen_ai.cost.assumed"]).toBe(true);
     expect(before1.chatDurationsMs).toHaveLength(1);
 
     fetch.mockImplementationOnce(stub(() => new Response("provider-body-secret", { status: 401 })));
     const failed = await runOne(fixture, "v1-hardened", 3, options);
     expect(previousClient?.getOptions().enabled).toBe(false);
-    expect(failed).toMatchObject({ completed: false, sent: true, failure: "ModelError http 401" });
+    expect(failed).toMatchObject({ completed: false, sent: true, turns: 1, failure: "ModelError http 401" });
 
     fetch.mockImplementationOnce(
       stub(() => {
@@ -56,27 +71,58 @@ test("benchmark keeps failed or unflushed runs out of summaries and pairs demo t
     const unsent = await runOne(fixture, "v1-hardened", 1, options);
     expect(unsent).toMatchObject({ sent: false, completed: true, inputTokens: 100 });
 
+    fetch.mockImplementationOnce(stub(() => success(null)));
+    const unmetered = await runOne(fixture, "v1-hardened", 4, options);
+    expect(unmetered).toMatchObject({ sent: true, completed: true, chats: 1, chatsWithUsage: 0 });
+    fetch.mockImplementationOnce(stub(() => success(120)));
     const before2 = await runOne(fixture, "v0-naive", 2, options);
+    fetch.mockImplementationOnce(stub(() => success(60)));
     const after2 = await runOne(fixture, "v1-hardened", 2, options);
     const summary = summarize([
       { ...before1, chatDurationsMs: Array<number>(20).fill(10), p95ChatMs: 10 },
       { ...before2, chatDurationsMs: [90], p95ChatMs: 90 },
       failed,
       { ...unsent, inputTokens: 0, outputTokens: 0, wallMs: 0 },
+      { ...unmetered, costUsd: 0, wallMs: after2.wallMs, chatDurationsMs: after2.chatDurationsMs },
       after2,
     ]);
     expect(summary["v0-naive"].p95ChatMs).toBe(10);
     expect(summary["v1-hardened"]).toMatchObject({
-      runs: 3,
-      evidenceRuns: 1,
+      runs: 4,
+      evidenceRuns: 2,
+      meteredRuns: 1,
       failedRuns: 1,
-      medianInputTokens: 100,
-      medianOutputTokens: 10,
+      medianInputTokens: 60,
+      medianCostUsd: after2.costUsd,
       medianWallMs: after2.wallMs,
       p95ChatMs: after2.p95ChatMs,
     });
 
     await appendRun(before1);
+    await appendRun({ ...unmetered, repetition: 1 });
+    await appendRun({ ...after2, fixtureId: "api-db-pool", repetition: 1 });
+    const noPair = await Bun.file(await buildDemo()).text();
+    expect(noPair).toContain("Comparison uses 0 fully metered pairs");
+    expect(noPair).toContain("<b>n/a</b><span>v0 → v1 median</span>");
+
+    const alternateEndpoint = await runOne(fixture, "v0-naive", 3, {
+      ...options,
+      baseUrl: "https://api.groq.com/other-path",
+    });
+    const saved = await Bun.file("bench/results.json").text();
+    for (const mismatch of [
+      { ...before1, model: "other-model" },
+      { ...before1, temperature: 0.5 },
+      alternateEndpoint,
+    ]) {
+      const error = await appendRun(mismatch).catch((reason: unknown) => reason);
+      expect(error).toHaveProperty(
+        "message",
+        expect.stringContaining("Delete bench/results.json to use a new configuration"),
+      );
+    }
+    expect(await Bun.file("bench/results.json").text()).toBe(saved);
+
     // Simulate a saved record from before flush results and redaction were recorded.
     const results = await Bun.file("bench/results.json").json();
     await Bun.write(
@@ -85,6 +131,7 @@ test("benchmark keeps failed or unflushed runs out of summaries and pairs demo t
         ...results,
         endpoint: options.baseUrl,
         runs: [
+          { ...before1, chatsWithUsage: undefined },
           {
             ...failed,
             endpoint: options.baseUrl,
@@ -95,6 +142,8 @@ test("benchmark keeps failed or unflushed runs out of summaries and pairs demo t
         ],
       }),
     );
+    const legacy = ResultsSchema.parse(await Bun.file("bench/results.json").json());
+    expect(legacy.summary["v0-naive"]).toMatchObject({ evidenceRuns: 1, meteredRuns: 0, medianInputTokens: null });
     for (const run of [before1, unsent, before2, after2]) await appendRun(run);
     const persisted = await Bun.file("bench/results.json").text();
     const html = await Bun.file(await buildDemo()).text();
@@ -105,11 +154,62 @@ test("benchmark keeps failed or unflushed runs out of summaries and pairs demo t
     expect(persisted).toContain('"failure": "Run failed"');
     expect(html).toContain("1 fixture × 2 modes × 3 repetitions");
     expect(html).toContain("5 recorded runs");
+    expect(html).toContain("Comparison uses 1 fully metered pair");
+    expect(html).toContain("<b>50% less</b><span>v0 → v1 median</span>");
     expect(html).toContain(before2.runId);
     expect(html).toContain(after2.runId);
     expect(html).not.toContain(before1.runId);
     expect(html).not.toContain(unsent.runId);
   } finally {
+    if (previousPrice === undefined) delete process.env.WASTEWATCH_ASSUME_PRICE;
+    else process.env.WASTEWATCH_ASSUME_PRICE = previousPrice;
+    fetch.mockRestore();
+    await Sentry.close(5000);
+    process.chdir(cwd);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a stalled v0 cell records its attempted turns and the matrix continues", async () => {
+  const fixtures = loadFixturesFor("checkout-429");
+  const cwd = process.cwd();
+  const directory = await mkdtemp(join(tmpdir(), "wastewatch-timeout-"));
+  const previousTimeout = process.env.WASTEWATCH_RUN_TIMEOUT_MS;
+  const fetch = spyOn(globalThis, "fetch");
+  const reply = (content: string) =>
+    Response.json({ model: "test-model", choices: [{ message: { content }, finish_reason: "stop" }] });
+  try {
+    process.chdir(directory);
+    process.env.WASTEWATCH_RUN_TIMEOUT_MS = "150";
+    fetch
+      .mockResolvedValueOnce(
+        reply('{"action":"tools","calls":[{"id":"c1","tool":"service_health","args":{"service":"payment"}}]}'),
+      )
+      .mockImplementationOnce(
+        stubFetch((_request, init) => {
+          const signal = init?.signal;
+          if (signal === undefined || signal === null) throw new Error("Expected an abort signal");
+          return new Promise((_, reject) => {
+            signal.addEventListener("abort", () => reject(new Error("Request aborted")), { once: true });
+          });
+        }),
+      )
+      .mockImplementation(stubFetch(() => Promise.resolve(reply('{"action":"final","answer":"done"}'))));
+    const { runs } = await bench({
+      baseUrl: "https://example.invalid",
+      model: "test-model",
+      temperature: 0,
+      reps: 1,
+      fixtures,
+      log: () => undefined,
+    });
+    expect(runs).toMatchObject([
+      { mode: "v0-naive", completed: false, stop: "error", failure: "ModelError aborted", turns: 2, chats: 2 },
+      { mode: "v1-hardened", completed: true, failure: null },
+    ]);
+  } finally {
+    if (previousTimeout === undefined) delete process.env.WASTEWATCH_RUN_TIMEOUT_MS;
+    else process.env.WASTEWATCH_RUN_TIMEOUT_MS = previousTimeout;
     fetch.mockRestore();
     await Sentry.close(5000);
     process.chdir(cwd);

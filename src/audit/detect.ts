@@ -52,6 +52,10 @@ function isChat(item: Item): boolean {
   return item.op === "gen_ai.chat";
 }
 
+function failed(item: Item): boolean {
+  return string(item, "error.type") !== null || item.status === "error";
+}
+
 function byStart(left: Item, right: Item): number {
   return left.start_timestamp - right.start_timestamp;
 }
@@ -78,7 +82,13 @@ function money(tokens: number, pricePerToken: number | null): number | null {
 
 function laterChats(items: readonly Item[], tool: Item): Item[] {
   return items
-    .filter((item) => isChat(item) && item.trace_id === tool.trace_id && item.start_timestamp >= tool.end_timestamp)
+    .filter(
+      (item) =>
+        isChat(item) &&
+        item.trace_id === tool.trace_id &&
+        item.start_timestamp >= tool.end_timestamp &&
+        (string(item, "gen_ai.response.model") !== null || string(item, "gen_ai.output.messages") !== null),
+    )
     .toSorted(byStart);
 }
 
@@ -89,9 +99,9 @@ const ChatMessages = z.array(
   }),
 );
 
-function resentChats(items: readonly Item[], toolSpan: Item): Item[] {
+function resentChats(items: readonly Item[], toolSpan: Item): number {
   const result = resultText(toolSpan);
-  if (result.length === 0) return [];
+  if (result.length === 0) return 0;
   const callId = string(toolSpan, "wastewatch.call_id");
   const sourceId = string(toolSpan, "wastewatch.source_call_id");
   const toolTurn = number(toolSpan, "wastewatch.turn");
@@ -107,28 +117,34 @@ function resentChats(items: readonly Item[], toolSpan: Item): Item[] {
         (resultText(item) === result || (sourceId !== null && string(item, "wastewatch.source_call_id") === sourceId)),
     )
   ) {
-    return [];
+    return 0;
   }
-  return laterChats(items, toolSpan).filter((chat) => {
+  const hasSource =
+    sourceId !== null &&
+    items.some(
+      (item) =>
+        item !== toolSpan &&
+        isTool(item) &&
+        item.trace_id === toolSpan.trace_id &&
+        string(item, "wastewatch.call_id") === sourceId,
+    );
+  const matchedTurns = new Set<number | string>();
+  for (const chat of laterChats(items, toolSpan)) {
+    const turnKey = number(chat, "wastewatch.turn") ?? chat.span_id;
+    if (matchedTurns.has(turnKey)) continue;
     const input = string(chat, "gen_ai.input.messages");
-    if (input === null) return false;
+    if (input === null) continue;
     let messages: unknown;
     try {
       messages = JSON.parse(input);
     } catch {
-      return false;
+      continue;
     }
     const parsed = ChatMessages.safeParse(messages);
-    if (!parsed.success) {
-      // Flat message histories lack response parts. Match the JSON-escaped payload.
-      return (
-        input.includes(JSON.stringify(result).slice(1, -1)) ||
-        (sourceId !== null && input.includes(JSON.stringify(sourceId)))
-      );
-    }
+    if (!parsed.success) continue;
     // Each assistant reply starts a turn, so reused call IDs still identify distinct results.
     let turn = 0;
-    return parsed.data.some(({ role, parts }) => {
+    const carriedResult = parsed.data.some(({ role, parts }) => {
       if (role === "assistant") turn += 1;
       return (
         role === "tool" &&
@@ -137,11 +153,13 @@ function resentChats(items: readonly Item[], toolSpan: Item): Item[] {
           ({ type, id, content }) =>
             type === "tool_call_response" &&
             (callId === null || id === callId) &&
-            (content === result || (sourceId !== null && content === sourceId)),
+            (content === result || (hasSource && content === sourceId)),
         )
       );
     });
-  });
+    if (carriedResult) matchedTurns.add(turnKey);
+  }
+  return matchedTurns.size;
 }
 
 function toolCalls(items: readonly Item[]): Item[][] {
@@ -172,14 +190,14 @@ export function duplicateToolCalls(items: readonly Item[]): Finding[] {
   const findings: Finding[] = [];
   for (const call of toolCalls(items)) {
     const item = call.at(-1);
-    if (item === undefined || flag(item, "wastewatch.cache_hit")) continue;
+    if (item === undefined || failed(item) || flag(item, "wastewatch.cache_hit")) continue;
     const key = `${item.trace_id}|${toolKey(item)}`;
     const first = seen.get(key);
     if (first === undefined) {
       seen.set(key, item);
       continue;
     }
-    const resent = resentChats(items, item).length;
+    const resent = resentChats(items, item);
     const resultTokens = estimateTokens(resultText(item));
     findings.push({
       pattern: "duplicate_tool_call",
@@ -244,7 +262,7 @@ export function contextBloat(items: readonly Item[], share = 0.4, duplicates = d
     const inputTokens = number(followUp, "gen_ai.usage.input_tokens");
     if (inputTokens === null || inputTokens === 0) continue;
     if (resultTokens / inputTokens < share) continue;
-    const resent = resentChats(items, item).length - 1;
+    const resent = resentChats(items, item) - 1;
     if (resent <= 0) continue;
     findings.push({
       pattern: "context_bloat",
@@ -261,9 +279,7 @@ export function contextBloat(items: readonly Item[], share = 0.4, duplicates = d
 }
 
 export function failedToolLoops(items: readonly Item[]): Finding[] {
-  const failures = [...items]
-    .toSorted(byStart)
-    .filter((item) => isTool(item) && (string(item, "error.type") !== null || item.status === "error"));
+  const failures = [...items].toSorted(byStart).filter((item) => isTool(item) && failed(item));
   const groups = new Map<string, Item[]>();
   for (const item of failures) {
     const key = `${item.trace_id}|${string(item, "gen_ai.tool.name") ?? item.name}|${string(item, "error.type") ?? item.status ?? "error"}`;
@@ -322,7 +338,7 @@ export type Totals = {
   estWastedTokens: number;
 };
 
-/** Measured numbers come from `gen_ai.usage.*`; only the waste column is an estimate. */
+/** Token usage and calculated cost come from their respective span attributes. */
 export function totals(items: readonly Item[]): Totals {
   let inputTokens = 0;
   let outputTokens = 0;
@@ -350,7 +366,7 @@ export function totals(items: readonly Item[]): Totals {
     }
     if (isTool(item)) {
       tools += 1;
-      if (string(item, "error.type") !== null || item.status === "error") failedTools += 1;
+      if (failed(item)) failedTools += 1;
       if (flag(item, "wastewatch.cache_hit")) cacheHits += 1;
     }
   }

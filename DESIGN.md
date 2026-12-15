@@ -1,5 +1,7 @@
 ## 1. Module interfaces
 
+> Design targets, not measurements: a size, ratio or timing written here is what the design aimed at. The code and `docs/fix-report-1.md` say what is actually implemented, and only `bench/results.json` may be quoted as a number.
+
 Paths are relative to `src/`. These are declaration sketches for Bun, strict TS 7 and Zod 4. Section 2 defines Action and Final. Section 3 defines Fixture. All run state belongs to one invocation.
 
 ```ts

@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import type { Fixture } from "../fixtures/index.ts";
 import { chatComplete, ModelError, type Message, type Reply, type Request } from "../model/client.ts";
@@ -182,11 +183,6 @@ function initialState(input: Input, policy: ModePolicy): State {
   };
 }
 
-async function sleep(ms: number): Promise<void> {
-  if (ms <= 0) return;
-  await new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 type Executed = { result: ToolResult; failureKey: string | null };
 
 async function executeOnce(state: State, call: Call, attempt: number, index: number): Promise<ToolResult> {
@@ -265,7 +261,12 @@ async function runCall(state: State, call: Call, index: number): Promise<Execute
       lastError = error;
       const retryable = error instanceof ToolError && error.kind === "429";
       if (!retryable || attempt === attempts) break;
-      await sleep(policy.delayMs429);
+      if (policy.delayMs429 > 0) {
+        await delay(policy.delayMs429, undefined, { signal: state.input.signal }).catch((abort: unknown) => {
+          state.cache.delete(key);
+          throw abort;
+        });
+      }
     }
   }
 
@@ -320,6 +321,7 @@ export async function runAgent(
     };
 
     for (;;) {
+      input.signal.throwIfAborted();
       if (policy.maxTurns !== null && state.turn >= policy.maxTurns) {
         return finish(
           { answer: partialAnswer(messages, "budget"), stop: "budget", turns: state.turn },
@@ -347,8 +349,7 @@ export async function runAgent(
             (error.kind === "network" ||
               (error.kind === "http" && (error.status === 402 || error.status === 429 || (error.status ?? 0) >= 500)));
           if (!retryable || attempt === 3 || input.signal.aborted) throw error;
-          await sleep(1000 * attempt);
-          if (input.signal.aborted) throw error;
+          await delay(1000 * attempt, undefined, { signal: input.signal });
           retries += 1;
         }
       }

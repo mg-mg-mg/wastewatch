@@ -6,7 +6,7 @@ import { HARDENED, NAIVE } from "./modes.ts";
 import { runAgent, parseTurn, systemPrompt } from "./loop.ts";
 import { ToolError, tools, type Call, type Input, type ModePolicy, type State } from "./tools.ts";
 import { loadFixtures } from "../fixtures/index.ts";
-import { estimateTokens } from "../audit/detect.ts";
+import { duplicateToolCalls, estimateTokens } from "../audit/detect.ts";
 import { audit } from "../audit/report.ts";
 import { ModelError, type Reply, type Request } from "../model/client.ts";
 import { initSentry } from "../telemetry/instrument.ts";
@@ -206,6 +206,38 @@ test.each([
     if (policy === HARDENED && first && second) {
       expect(second.start_timestamp - first.end_timestamp).toBeGreaterThanOrEqual(0.45);
     }
+  });
+});
+
+test("checkout-429 recovery delivers its first successful result without estimated waste", async () => {
+  await withLedger(async (runId) => {
+    initSentry({ runId, environment: "test", release: "test" });
+    await runAgent(
+      { ...state(HARDENED, runId).input, fixture: SECOND, signal: AbortSignal.timeout(4000) },
+      HARDENED,
+      scriptedReplies([
+        '{"action":"tools","calls":[{"id":"c1","tool":"search_logs","args":{"service":"payment","query":"429"}}]}',
+        '{"action":"tools","calls":[{"id":"c2","tool":"search_logs","args":{"service":"payment","query":"429"}}]}',
+        '{"action":"final","answer":"done"}',
+      ]),
+    );
+    await Sentry.flush(5000);
+    const items = await readLedger(runId);
+    const attempts = items.filter(({ op }) => op === "gen_ai.execute_tool");
+    expect(attempts.map(({ attributes }) => [attributes["wastewatch.call_id"], attributes["error.type"]])).toEqual([
+      ["c1", "429"],
+      ["c1", "429"],
+      ["c2", "429"],
+      ["c2", undefined],
+    ]);
+    const deliveries = items.filter(
+      ({ op, attributes }) =>
+        op === "gen_ai.chat" &&
+        String(attributes["gen_ai.input.messages"]).includes('"type":"tool_call_response","id":"c2"'),
+    );
+    expect(deliveries.map(({ attributes }) => attributes["wastewatch.turn"])).toEqual([3]);
+    expect(duplicateToolCalls(items)).toHaveLength(0);
+    expect(audit(items).measured.estWastedTokens).toBe(0);
   });
 });
 

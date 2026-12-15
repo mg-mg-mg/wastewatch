@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 
 export type Message = { role: "system" | "user" | "assistant"; content: string };
@@ -60,7 +61,8 @@ export async function chatComplete(request: Request, signal: AbortSignal): Promi
   let response: Response | undefined;
   let data: unknown;
   try {
-    await pace();
+    await pace(signal);
+    signal.throwIfAborted();
     response = await fetch(`${request.baseUrl.replace(/\/+$/, "")}/chat/completions`, {
       method: "POST",
       headers,
@@ -113,10 +115,10 @@ function minIntervalMs(): number {
   return Number.isFinite(raw) && raw > 0 ? raw : 0;
 }
 
-async function pace(): Promise<void> {
+async function pace(signal: AbortSignal): Promise<void> {
   const interval = minIntervalMs();
   if (interval === 0) return;
   const wait = lastCallAt + interval - Date.now();
-  if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+  if (wait > 0) await delay(wait, undefined, { signal });
   lastCallAt = Date.now();
 }

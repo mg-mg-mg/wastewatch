@@ -1,5 +1,7 @@
 # WasteWatch — Sentry Agent Tracing Challenge 출품 스펙
 
+> **설계 목표 문서다.** 여기 적힌 비율·훅·소요 시간은 설계할 때의 목표이고 측정값이 아니다. 실제 수치는 `bench/results.json`에서만 인용한다. 구현과 어긋난 항목은 `docs/fix-report-1.md`와 `AUDIT2.md`가 기록한다.
+
 - 대회: Sentry Agent Tracing Challenge (Sentry · DEV Community) · 마감 **2026-12-28 16:59 KST** · 3명 × $1,000
 - 심사: ① Sentry Agent Tracing의 의미 있는 사용 ② 트레이스 설명의 명확성 ③ 독창성·창의성 (동점 시 DEV 포스트 반응 수)
 - 필수 5종: 실트레이스(모델 콜·도구 콜·토큰) / 트레이스로 성능·디버깅 설명 / Sentry 스크린샷 / 데모(영상 또는 작동 링크) / (로그인 필요 시) 테스트 자격증명. 보너스: Conversations·깨진 도구 호출·낭비 토큰 사례

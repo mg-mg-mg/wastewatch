@@ -6,6 +6,7 @@ import { runAgent } from "./agent/loop.ts";
 import { appendRun, bench, loadFixturesFor, runOne, summarize } from "./bench.ts";
 import { buildDemo } from "./demo/build.ts";
 import { audit } from "./audit/report.ts";
+import { priceFor } from "./telemetry/cost.ts";
 import { initSentry } from "./telemetry/instrument.ts";
 import { readLedger } from "./telemetry/ledger.ts";
 import type { Mode } from "./agent/tools.ts";
@@ -136,12 +137,12 @@ async function commandBench(args: readonly string[]): Promise<number> {
   const summary = results.summary;
   console.log("");
   console.log(
-    "mode          runs  evidence  failed runs  in(med)  out(med)  cost(med)  wall(med)  failed tools  cache  matched",
+    "mode          runs  evidence  metered  failed runs  in(med)  out(med)  cost(med)  wall(med)  failed tools  cache  matched",
   );
   for (const mode of ["v0-naive", "v1-hardened"] as const) {
     const row = summary[mode];
     console.log(
-      `${mode.padEnd(13)} ${String(row.runs).padStart(4)}  ${String(row.evidenceRuns).padStart(8)}  ${String(row.failedRuns).padStart(11)}  ${String(row.medianInputTokens ?? "-").padStart(7)}  ${String(row.medianOutputTokens ?? "-").padStart(8)}  ${(row.medianCostUsd === null ? "-" : row.medianCostUsd.toFixed(6)).padStart(9)}  ${String(row.medianWallMs ?? "-").padStart(9)}  ${String(row.totalFailedTools).padStart(12)}  ${String(row.totalCacheHits).padStart(5)}  ${String(row.medianMatched ?? "-").padStart(7)}`,
+      `${mode.padEnd(13)} ${String(row.runs).padStart(4)}  ${String(row.evidenceRuns).padStart(8)}  ${String(row.meteredRuns).padStart(7)}  ${String(row.failedRuns).padStart(11)}  ${String(row.medianInputTokens ?? "-").padStart(7)}  ${String(row.medianOutputTokens ?? "-").padStart(8)}  ${(row.medianCostUsd === null ? "-" : row.medianCostUsd.toFixed(6)).padStart(9)}  ${String(row.medianWallMs ?? "-").padStart(9)}  ${String(row.totalFailedTools).padStart(12)}  ${String(row.totalCacheHits).padStart(5)}  ${String(row.medianMatched ?? "-").padStart(7)}`,
     );
   }
   console.log("\nwrote bench/results.json");
@@ -184,11 +185,13 @@ async function commandAudit(args: readonly string[]): Promise<number> {
     return 2;
   }
   const items = await readLedger(runId);
-  const pricePerMillion = Number(process.env["WASTEWATCH_ASSUME_PRICE"]?.trim() || NaN);
-  const report = audit(
-    items,
-    Number.isFinite(pricePerMillion) && pricePerMillion >= 0 ? pricePerMillion / 1_000_000 : null,
-  );
+  const rates = new Set<number | undefined>();
+  for (const { op, attributes } of items) {
+    const model = attributes["gen_ai.response.model"];
+    if (op === "gen_ai.chat" && typeof model === "string") rates.add(priceFor(model)?.input);
+  }
+  const rate = rates.size === 0 ? priceFor()?.input : rates.size === 1 ? rates.values().next().value : undefined;
+  const report = audit(items, rate === undefined ? null : rate / 1_000_000);
   console.log(report.text);
   return 0;
 }
