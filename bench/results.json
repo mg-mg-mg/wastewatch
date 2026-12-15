@@ -1,0 +1,65 @@
+{
+  "generatedAt": "2026-12-15T17:50:02.289Z",
+  "model": "openai-fast",
+  "endpoint": "https://text.pollinations.ai/openai",
+  "temperature": 0.2,
+  "reps": 1,
+  "summary": {
+    "v0-naive": {
+      "runs": 0,
+      "medianInputTokens": null,
+      "medianOutputTokens": null,
+      "medianCostUsd": null,
+      "medianWallMs": null,
+      "p95ChatMs": null,
+      "totalFailedTools": 0,
+      "totalCacheHits": 0,
+      "medianTurns": null,
+      "medianMatched": null,
+      "medianWastedTokens": null
+    },
+    "v1-hardened": {
+      "runs": 1,
+      "medianInputTokens": 0,
+      "medianOutputTokens": 0,
+      "medianCostUsd": null,
+      "medianWallMs": 49848,
+      "p95ChatMs": 49801,
+      "totalFailedTools": 0,
+      "totalCacheHits": 0,
+      "medianTurns": 0,
+      "medianMatched": 0,
+      "medianWastedTokens": 0
+    }
+  },
+  "runs": [
+    {
+      "runId": "v1-api-db-pool-r1-2026-12-15T17-49-12-330Z",
+      "fixtureId": "api-db-pool",
+      "mode": "v1-hardened",
+      "repetition": 1,
+      "startedAt": "2026-12-15T17:49:12.330Z",
+      "model": "openai-fast",
+      "endpoint": "https://text.pollinations.ai/openai",
+      "temperature": 0.2,
+      "stop": "error",
+      "turns": 0,
+      "chats": 1,
+      "tools": 0,
+      "failedTools": 0,
+      "cacheHits": 0,
+      "inputTokens": 0,
+      "outputTokens": 0,
+      "costUsd": null,
+      "wallMs": 49848,
+      "p50ChatMs": 49801,
+      "p95ChatMs": 49801,
+      "estWastedTokens": 0,
+      "matched": 0,
+      "required": 3,
+      "endpointRetries": 1,
+      "failure": "ModelError: Model endpoint returned HTTP 400: {\"success\":false,\"error\":{\"message\":\"Invalid model or alias: \\\"openai/gpt-6-luna:classic\\\". Must be a valid model name or alias.\",\"code\":\"BAD_REQUEST\",\"timestamp\":\"2026-12-15T17:50:00.881Z\"},\"status\":400}",
+      "answer": ""
+    }
+  ]
+}

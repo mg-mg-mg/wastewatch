@@ -141,3 +141,41 @@ export const tools: { [K in Tool]: ToolSpec<K> } = {
     },
   ),
 };
+
+/** Validate arguments without narrowing the caller into the per-tool union. */
+export function validateCall(call: Call): { ok: true } | { ok: false; detail: string } {
+  const spec = tools[call.tool];
+  const parsed = spec.input.safeParse(call.args);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    return { ok: false, detail: `invalid arguments at ${issue?.path.join(".") ?? "args"}` };
+  }
+  return { ok: true };
+}
+
+/** Execute one call, so callers never handle the per-tool argument union. */
+export async function runTool(call: Call, state: State): Promise<string> {
+  switch (call.tool) {
+    case "search_logs": {
+      const parsed = tools.search_logs.input.safeParse(call.args);
+      if (!parsed.success) throw new ToolError("invalid_tool_args", "Invalid tool arguments");
+      return tools.search_logs.execute(parsed.data, state);
+    }
+    case "service_health": {
+      const parsed = tools.service_health.input.safeParse(call.args);
+      if (!parsed.success) throw new ToolError("invalid_tool_args", "Invalid tool arguments");
+      return tools.service_health.execute(parsed.data, state);
+    }
+    case "fetch_runbook": {
+      const parsed = tools.fetch_runbook.input.safeParse(call.args);
+      if (!parsed.success) throw new ToolError("invalid_tool_args", "Invalid tool arguments");
+      return tools.fetch_runbook.execute(parsed.data, state);
+    }
+    case "post_timeline": {
+      const parsed = tools.post_timeline.input.safeParse(call.args);
+      if (!parsed.success) throw new ToolError("invalid_tool_args", "Invalid tool arguments");
+      return tools.post_timeline.execute(parsed.data, state);
+    }
+  }
+  throw new ToolError("invalid_tool_args", "Unknown tool");
+}

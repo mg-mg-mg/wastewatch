@@ -4,10 +4,7 @@ import { ToolError, tools, type Call, type State, type ToolResult } from "../age
 import { ModelError, type Message, type Reply, type Request } from "../model/client.ts";
 import { costUsd } from "./cost.ts";
 
-type Outcome = {
-  answer: { action: "final"; answer: string };
-  stop: "final" | "budget" | "loop" | "protocol";
-};
+type AgentOutcome = { answer: string; stop: string };
 type Work<T> = (span: Sentry.Span) => Promise<T>;
 
 const AGENT = "wastewatch";
@@ -89,7 +86,7 @@ export function setRunContext(conversationId: string): void {
   Sentry.setUser({ id: "wastewatch-bench" });
 }
 
-export function withAgentSpan(state: State, work: Work<Outcome>): Promise<Outcome> {
+export function withAgentSpan<T extends AgentOutcome>(state: State, work: Work<T>): Promise<T> {
   return Sentry.withIsolationScope(() => {
     setRunContext(state.input.runId);
     return Sentry.startSpan(
@@ -107,7 +104,7 @@ export function withAgentSpan(state: State, work: Work<Outcome>): Promise<Outcom
           const outcome = await work(span);
           span.setAttribute(
             "gen_ai.output.messages",
-            serializeMessages([{ role: "assistant", content: outcome.answer.answer }]),
+            serializeMessages([{ role: "assistant", content: outcome.answer }]),
           );
           return outcome;
         } catch (error) {
