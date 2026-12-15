@@ -4,3 +4,5 @@ node_modules/
 runs/
 demo/*.png
 .DS_Store
+runs/
+bench/results.json

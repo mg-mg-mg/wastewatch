@@ -11,8 +11,13 @@ import { initSentry } from "../telemetry/instrument.ts";
 import { readLedger } from "../telemetry/ledger.ts";
 import { setRunContext, withAgentSpan, withChatSpan, withToolSpan } from "../telemetry/spans.ts";
 
-const fixture = loadFixtures()[0];
-if (fixture === undefined) throw new Error("fixtures must load");
+function fixtureAt(index: number) {
+  const [value] = loadFixtures().slice(index, index + 1);
+  if (value === undefined) throw new Error("fixtures must load");
+  return value;
+}
+
+const fixture = fixtureAt(0);
 const loaded = loadFixtures();
 const SECOND = loaded[1];
 if (SECOND === undefined) throw new Error("fixtures must load");
