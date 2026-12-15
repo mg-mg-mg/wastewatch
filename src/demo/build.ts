@@ -23,6 +23,14 @@ function ms(value: number | null): string {
   return `${Math.round(value).toLocaleString("en-US")} ms`;
 }
 
+function percentChange(before: number | null, after: number | null): string {
+  if (before === null || after === null) return "n/a";
+  if (before === after) return "unchanged";
+  if (before <= 0) return "n/a";
+  const percent = Math.round((Math.abs(after - before) / before) * 100);
+  return `${percent === 0 ? "less than 1%" : `${percent}%`} ${after > before ? "more" : "less"}`;
+}
+
 type SpanRow = { label: string; depth: number; start: number; width: number; tone: string; detail: string };
 
 function buildRows(items: readonly Item[]): SpanRow[] {
@@ -92,11 +100,7 @@ export async function buildDemo(): Promise<string> {
   const allV1 = results.summary["v1-hardened"];
   const beforeInput = v0?.medianInputTokens ?? null;
   const afterInput = v1?.medianInputTokens ?? null;
-  const saving =
-    beforeInput !== null && beforeInput > 0 && afterInput !== null
-      ? Math.round((1 - afterInput / beforeInput) * 100)
-      : null;
-  const inputDelta = saving === null ? "n/a" : `${Math.abs(saving)}% ${saving < 0 ? "more" : "less"}`;
+  const inputDelta = percentChange(beforeInput, afterInput);
   const beforeCost = v0?.medianCostUsd ?? null;
   const afterCost = v1?.medianCostUsd ?? null;
   const costChange = beforeCost === null || afterCost === null ? null : afterCost - beforeCost;

@@ -40,3 +40,9 @@
 3. The input-budget test sets `maxInputTokens` to 99 and verifies a budget stop after the first chat reports 100 input tokens, with `wastewatch.budget_exceeded=input_tokens` in the ledger.
 
 The installed Sentry Fetch integration checks `tracePropagationTargets` before adding headers. The empty list matches no URLs and keeps `sentry-trace` and `baggage` off outbound requests, including model calls with the local ledger configuration.
+
+## Round 5
+
+1. The demo compares input medians before rounding. The benchmark test checks increases and decreases, including 1,000 to 1,001 and 1,000 to 999, and verifies that equal medians display `unchanged`.
+2. Both `bench` and `cell` record `assumedPriceUsdPerMillion` in the results header. Switching from $2 to $1 per million input tokens rejects the merge and preserves the file. An assumed rate makes both paired cost medians null and the demo delta `n/a`.
+3. The offline test in `src/telemetry/egress.test.ts` stubs fetch before loading Sentry in a fresh process. It runs one agent turn through `chatComplete` and checks that the request carries neither `sentry-trace` nor `baggage`.

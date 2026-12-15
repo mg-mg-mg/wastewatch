@@ -92,8 +92,8 @@ is assumed through `WASTEWATCH_ASSUME_PRICE` the audit still calls the waste col
 
 | behaviour | v0 naive | v1 hardened | the span that proves it |
 | --- | --- | --- | --- |
-| identical tool call | executed again, result resent | served from the run cache | `wastewatch.cache_hit=true` |
-| rejected arguments | same call retried 5× | one rejection, then a repair message | `error.type=invalid_tool_args` count |
+| identical read call | executed again, result resent | served from the run cache; the model gets a short reference | `wastewatch.cache_hit=true` |
+| rejected arguments | five identical rejection spans, no repair | one rejection, then a correction message | `error.type=invalid_tool_args` count, `wastewatch.repair_instruction` |
 | repeated failure | 5 attempts before giving up | stops at 2 with a partial answer | `wastewatch.failure_count`, `wastewatch.stop_reason=loop` |
 | independent calls | serial | `Promise.all` | overlapping sibling spans |
 | provider 429 on a tool | 5 immediate attempts | 2 attempts, 500 ms apart | `wastewatch.attempt` |
@@ -102,25 +102,23 @@ is assumed through `WASTEWATCH_ASSUME_PRICE` the audit still calls the waste col
 ## The audit
 
 `bun run audit --run <runId>` reads `runs/<runId>/ledger.jsonl` — the span items the instrumentation
-handed to the SDK — and prints (shape shown; the numbers below are illustrative, not a benchmark):
+handed to the SDK — and prints this shape (the field labels and the coverage wording are literal;
+the numbers come from your run):
 
 ```
 WasteWatch audit
-spans: 21 · model calls: 5 · tool calls: 6 (failed 4, cache hits 0)
-measured: input 12431 tokens from 5 of 5 model calls · output 812 tokens
-calculated: cost $0.0314 from published per-million prices for 5 of 5 model calls
-estimated waste: 46 tokens (share: 0% of measured input) · $0.000092 at $2/M input tokens
+spans: <n> · model calls: <n> · tool calls: <n> (failed <n>, cache hits <n>)
+measured: input <n> tokens from <n> of <n> model calls · output <n> tokens
+calculated: cost $<n> from published per-million prices for <n> of <n> model calls
+estimated waste: <n> tokens (share: <n>% of measured input) · $<n> at $<n>/M input tokens
 
-1. [duplicate_tool_call] 46 tokens est.
-   search_logs was called again with identical arguments. Its result of 46 estimated tokens appeared in 1 later model call(s).
-   spans: 6f2a..., 91bc...
+1. [duplicate_tool_call] <n> tokens est.
+   search_logs was called again with identical arguments. Its result of <n> estimated tokens appeared in <n> later model call(s).
+   spans: <span id>, <span id>
 2. [retry_storm] 0 tokens est.
-   search_logs had 3 consecutive failed attempts during retries, adding 1240 ms of wall time.
-   spans: 3d4e..., 7a91..., b02c...
+   search_logs had <n> consecutive failed attempts during retries, adding <n> ms of wall time.
+   spans: <span id>, <span id>, <span id>
 ```
-
-The block above is the printed shape, not a benchmark: the labels, the coverage counts and the
-zero-token storm are what the code emits, and your own run replaces the numbers.
 
 - **Measured** = `gen_ai.usage.*` from the spans, counted only from calls that reported it.
 - **Calculated** = money from the published per-million price table for the model the endpoint named,
@@ -176,18 +174,25 @@ src/
 
 ## Honest notes
 
-- **What is verified in this repo.** The test suite (`bun test`, 38 tests), `tsc --noEmit`,
-  `oxlint --type-aware` and `oxfmt --check` pass; span attributes match the contract table above; a
-  manual-instrumentation spike's spans were confirmed in the Sentry `wastewatch` project's AI Agents
-  dashboard (including the Conversations replay).
+- **What is verified in this repo.** The test suite (`bun test`), `tsc --noEmit`, `oxlint --type-aware`
+  and `oxfmt --check` pass; span attributes match the contract table above. A manual-instrumentation
+  spike in my own Sentry project (`mg-agent-lab` / `wastewatch`) showed its spans and the Conversations
+  replay in the AI Agents dashboard; that capture is external to this repo and is one of the
+  submission's screenshots, not something a reader can reproduce from the code alone.
 - **What is not verified yet.** No benchmark against a hosted model is committed, so this repo makes
   no savings or latency claim. Capture the Sentry screenshots and the demo page only after a keyed
   run, and label every number with the run id it came from.
 - **Bun needs manual instrumentation.** On Bun 1.4.5 the Sentry SDK cannot see the OpenAI client's
   diagnostics channel, so `openai` SDK auto-instrumentation yields only `http.client` spans. This
   repo instruments manually, which is also what makes the custom `wastewatch.*` attributes possible.
+- **Loops report counts, not time.** `retry_storm` and `failed_tool_loop` print the number of
+  attempts and the model calls between them; they add no token estimate, because a failed attempt
+  inside one batch never reaches the model.
 - **The keyless default endpoint is small.** Its anonymous tier paces callers and rejects a request
   as large as a full triage turn, which is a property of the endpoint, not of the agent.
+- **The ledger is not a receipt.** It records the span items the instrumentation produced, one per
+  row, in the envelope shape the SDK serialises before transport. Whether Sentry accepted them is
+  answered by the dashboard (or `Sentry.flush` plus a sent Sentry view), not by the ledger.
 - **Fixtures are synthetic.** Log lines, health payloads and runbooks are written for this repo; no
   production data is included.
 

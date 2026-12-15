@@ -6,6 +6,7 @@ import { runAgent, type Outcome } from "./agent/loop.ts";
 import { chatComplete, ModelError } from "./model/client.ts";
 import { loadFixtures, type Fixture } from "./fixtures/index.ts";
 import { audit } from "./audit/report.ts";
+import { priceFor } from "./telemetry/cost.ts";
 import { readLedger } from "./telemetry/ledger.ts";
 import { initSentry } from "./telemetry/instrument.ts";
 import type { Mode } from "./agent/tools.ts";
@@ -98,6 +99,7 @@ export const ResultsSchema = z
     endpoint: z.string(),
     endpointFingerprint: z.string().optional(),
     temperature: z.number(),
+    assumedPriceUsdPerMillion: z.number().nonnegative().nullable().default(null),
     reps: z.number(),
     runs: z.array(RunSchema),
   })
@@ -105,7 +107,7 @@ export const ResultsSchema = z
     ...results,
     endpoint: endpointOrigin(results.endpoint),
     endpointFingerprint: results.endpointFingerprint ?? endpointFingerprint(results.endpoint),
-    ...summarize(results.runs),
+    ...summarize(results.runs, results.assumedPriceUsdPerMillion),
   }));
 
 export type Results = z.infer<typeof ResultsSchema>;
@@ -250,6 +252,7 @@ export async function runOne(
 export async function appendRun(input: RunRecord): Promise<Results> {
   const record = RunSchema.parse(input);
   const fingerprint = record.endpointFingerprint ?? endpointFingerprint(input.endpoint);
+  const assumedPriceUsdPerMillion = priceFor()?.input ?? null;
   const path = join("bench", "results.json");
   const runs: RunRecord[] = [];
   const file = Bun.file(path);
@@ -259,10 +262,11 @@ export async function appendRun(input: RunRecord): Promise<Results> {
       previous.model !== record.model ||
       previous.endpoint !== record.endpoint ||
       previous.endpointFingerprint !== fingerprint ||
-      previous.temperature !== record.temperature
+      previous.temperature !== record.temperature ||
+      previous.assumedPriceUsdPerMillion !== assumedPriceUsdPerMillion
     ) {
       throw new Error(
-        "Benchmark configuration differs in model, endpoint, or temperature. Delete bench/results.json to use a new configuration.",
+        "Benchmark configuration differs in model, endpoint, temperature, or assumed price. Delete bench/results.json to use a new configuration.",
       );
     }
     runs.push(
@@ -279,8 +283,9 @@ export async function appendRun(input: RunRecord): Promise<Results> {
     endpoint: record.endpoint,
     endpointFingerprint: fingerprint,
     temperature: record.temperature,
+    assumedPriceUsdPerMillion,
     reps: Math.max(...runs.map((run) => run.repetition)),
-    ...summarize(runs),
+    ...summarize(runs, assumedPriceUsdPerMillion),
     runs,
   };
   await mkdir("bench", { recursive: true });
@@ -308,7 +313,7 @@ export function meteredPairs(runs: readonly RunRecord[]): [RunRecord, RunRecord]
   return pairs;
 }
 
-export function summarize(runs: readonly RunRecord[]) {
+export function summarize(runs: readonly RunRecord[], assumedPriceUsdPerMillion: number | null = null) {
   const pairs = meteredPairs(runs);
   const build = (modeRuns: readonly RunRecord[]): ModeSummary => {
     const group = modeRuns.filter((run) => run.completed && run.sent);
@@ -345,7 +350,7 @@ export function summarize(runs: readonly RunRecord[]) {
   if (pairs.length === 0) return { summary, paired: null };
   const v0 = build(pairs.map(([before]) => before));
   const v1 = build(pairs.map(([, after]) => after));
-  if (v0.pricedRuns !== pairs.length || v1.pricedRuns !== pairs.length) {
+  if (assumedPriceUsdPerMillion !== null || v0.pricedRuns !== pairs.length || v1.pricedRuns !== pairs.length) {
     v0.medianCostUsd = null;
     v1.medianCostUsd = null;
   }
@@ -353,6 +358,7 @@ export function summarize(runs: readonly RunRecord[]) {
 }
 
 export async function bench(options: BenchOptions): Promise<Results> {
+  const assumedPriceUsdPerMillion = priceFor()?.input ?? null;
   const runs: RunRecord[] = [];
   for (const fixture of options.fixtures) {
     for (const mode of ["v0-naive", "v1-hardened"] as const) {
@@ -367,8 +373,9 @@ export async function bench(options: BenchOptions): Promise<Results> {
     endpoint: endpointOrigin(options.baseUrl),
     endpointFingerprint: endpointFingerprint(options.baseUrl),
     temperature: options.temperature,
+    assumedPriceUsdPerMillion,
     reps: options.reps,
-    ...summarize(runs),
+    ...summarize(runs, assumedPriceUsdPerMillion),
     runs,
   };
   await mkdir("bench", { recursive: true });

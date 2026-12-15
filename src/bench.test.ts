@@ -28,14 +28,14 @@ test("benchmark compares fully metered pairs and refuses to merge different conf
   const fetch = spyOn(globalThis, "fetch");
   const previousPrice = process.env.WASTEWATCH_ASSUME_PRICE;
   const stub = (reply: () => Response) => stubFetch(() => Promise.resolve(reply()));
-  const success = (input: number | null = 100) =>
+  const success = (input: number | null = 100, model = "gpt-4.1") =>
     Response.json({
-      model: "test-model",
+      model,
       choices: [{ message: { content: '{"action":"final","answer":"done"}' }, finish_reason: "stop" }],
       ...(input === null ? {} : { usage: { prompt_tokens: input, completion_tokens: 10 } }),
     });
   try {
-    process.env.WASTEWATCH_ASSUME_PRICE = "1.25";
+    delete process.env.WASTEWATCH_ASSUME_PRICE;
     fetch.mockImplementation(stub(success));
     const before1 = await runOne(fixture, "v0-naive", 1, options);
     const previousClient = Sentry.getClient();
@@ -47,9 +47,6 @@ test("benchmark compares fully metered pairs and refuses to merge different conf
       chatsWithPrice: 1,
       endpoint: "https://api.groq.com",
     });
-    expect(before1.costUsd).toBe(0.0001625);
-    const chat = (await readLedger(before1.runId)).find(({ op }) => op === "gen_ai.chat");
-    expect(chat?.attributes["gen_ai.cost.assumed"]).toBe(true);
     expect(before1.chatDurationsMs).toHaveLength(1);
 
     fetch.mockImplementationOnce(stub(() => new Response("provider-body-secret", { status: 401 })));
@@ -156,6 +153,7 @@ test("benchmark compares fully metered pairs and refuses to merge different conf
       "bench/results.json",
       JSON.stringify({
         ...results,
+        assumedPriceUsdPerMillion: undefined,
         endpoint: options.baseUrl,
         runs: [
           { ...before1, chatsWithUsage: undefined, chatsWithPrice: undefined },
@@ -170,6 +168,7 @@ test("benchmark compares fully metered pairs and refuses to merge different conf
       }),
     );
     const legacy = ResultsSchema.parse(await Bun.file("bench/results.json").json());
+    expect(legacy).toHaveProperty("assumedPriceUsdPerMillion", null);
     expect(legacy.summary["v0-naive"]).toMatchObject({ evidenceRuns: 1, meteredRuns: 0, medianInputTokens: null });
     expect(legacy.runs[0]?.chatsWithPrice).toBe(1);
     for (const run of [before1, unsent, before2, after2]) await appendRun(run);
@@ -184,11 +183,23 @@ test("benchmark compares fully metered pairs and refuses to merge different conf
     expect(html).toContain("5 recorded runs");
     expect(html).toContain("Comparison uses 1 fully metered pair");
     expect(html).toContain("<b>50% less</b><span>v0 → v1 median</span>");
-    expect(html).toContain("<b>$0.00008 less</b><span>v0 → v1 median</span>");
+    expect(html).toContain("<b>$0.00012 less</b><span>v0 → v1 median</span>");
     expect(html).toContain(before2.runId);
     expect(html).toContain(after2.runId);
     expect(html).not.toContain(before1.runId);
     expect(html).not.toContain(unsent.runId);
+
+    await appendRun({ ...before2, inputTokens: 1_000 });
+    for (const [inputTokens, delta] of [
+      [1_100, "10% more"],
+      [1_001, "less than 1% more"],
+      [1_000, "unchanged"],
+      [999, "less than 1% less"],
+      [900, "10% less"],
+    ] as const) {
+      await appendRun({ ...after2, inputTokens });
+      expect(await Bun.file(await buildDemo()).text()).toContain(`<span>Input tokens / run</span><b>${delta}</b>`);
+    }
 
     await appendRun({ ...after2, repetition: 1, costUsd: null, chatsWithPrice: 0 });
     const staggeredPrices = await appendRun({ ...before2, chats: 2, chatsWithUsage: 2, chatsWithPrice: 1 });
@@ -202,6 +213,35 @@ test("benchmark compares fully metered pairs and refuses to merge different conf
     const unpricedDemo = await Bun.file(await buildDemo()).text();
     expect(unpricedDemo).toContain("<span>Cost / run</span><b>n/a</b>");
     expect(unpricedDemo).toContain("<th>Cost / run (median)</th><td>n/a</td><td>n/a</td>");
+
+    await rm("bench/results.json");
+    process.env.WASTEWATCH_ASSUME_PRICE = " 2.0 ";
+    fetch.mockImplementation(stub(() => success(100, "test-model")));
+    const assumedBefore = await runOne(fixture, "v0-naive", 5, options);
+    expect(assumedBefore.costUsd).toBe(0.00026);
+    const chat = (await readLedger(assumedBefore.runId)).find(({ op }) => op === "gen_ai.chat");
+    expect(chat?.attributes["gen_ai.cost.assumed"]).toBe(true);
+
+    await appendRun(assumedBefore);
+    const assumedFile = Bun.file("bench/results.json");
+    const savedAssumption = await assumedFile.text();
+    expect(savedAssumption).toContain('"assumedPriceUsdPerMillion": 2');
+    process.env.WASTEWATCH_ASSUME_PRICE = "1";
+    const priceMismatch = await appendRun(assumedBefore).catch((reason: unknown) => reason);
+    expect(priceMismatch).toHaveProperty(
+      "message",
+      expect.stringContaining("assumed price. Delete bench/results.json to use a new configuration"),
+    );
+    expect(await assumedFile.text()).toBe(savedAssumption);
+
+    process.env.WASTEWATCH_ASSUME_PRICE = "2";
+    const assumedPair = await appendRun(await runOne(fixture, "v1-hardened", 5, options));
+    expect(assumedPair.paired).toMatchObject({
+      pairs: 1,
+      "v0-naive": { pricedRuns: 1, medianCostUsd: null },
+      "v1-hardened": { pricedRuns: 1, medianCostUsd: null },
+    });
+    expect(await Bun.file(await buildDemo()).text()).toContain("<span>Cost / run</span><b>n/a</b>");
   } finally {
     if (previousPrice === undefined) delete process.env.WASTEWATCH_ASSUME_PRICE;
     else process.env.WASTEWATCH_ASSUME_PRICE = previousPrice;
@@ -217,12 +257,14 @@ test("a stalled v0 cell records its attempted turns and the matrix continues", a
   const cwd = process.cwd();
   const directory = await mkdtemp(join(tmpdir(), "wastewatch-timeout-"));
   const previousTimeout = process.env.WASTEWATCH_RUN_TIMEOUT_MS;
+  const previousPrice = process.env.WASTEWATCH_ASSUME_PRICE;
   const fetch = spyOn(globalThis, "fetch");
   const reply = (content: string) =>
     Response.json({ model: "test-model", choices: [{ message: { content }, finish_reason: "stop" }] });
   try {
     process.chdir(directory);
     process.env.WASTEWATCH_RUN_TIMEOUT_MS = "150";
+    process.env.WASTEWATCH_ASSUME_PRICE = "0";
     fetch
       .mockResolvedValueOnce(
         reply('{"action":"tools","calls":[{"id":"c1","tool":"service_health","args":{"service":"payment"}}]}'),
@@ -237,7 +279,7 @@ test("a stalled v0 cell records its attempted turns and the matrix continues", a
         }),
       )
       .mockImplementation(stubFetch(() => Promise.resolve(reply('{"action":"final","answer":"done"}'))));
-    const { runs } = await bench({
+    const { runs, assumedPriceUsdPerMillion } = await bench({
       baseUrl: "https://example.invalid",
       model: "test-model",
       temperature: 0,
@@ -249,9 +291,13 @@ test("a stalled v0 cell records its attempted turns and the matrix continues", a
       { mode: "v0-naive", completed: false, stop: "error", failure: "ModelError aborted", turns: 2, chats: 2 },
       { mode: "v1-hardened", completed: true, failure: null },
     ]);
+    expect(assumedPriceUsdPerMillion).toBe(0);
+    expect(await Bun.file("bench/results.json").text()).toContain('"assumedPriceUsdPerMillion": 0');
   } finally {
     if (previousTimeout === undefined) delete process.env.WASTEWATCH_RUN_TIMEOUT_MS;
     else process.env.WASTEWATCH_RUN_TIMEOUT_MS = previousTimeout;
+    if (previousPrice === undefined) delete process.env.WASTEWATCH_ASSUME_PRICE;
+    else process.env.WASTEWATCH_ASSUME_PRICE = previousPrice;
     fetch.mockRestore();
     await Sentry.close(5000);
     process.chdir(cwd);

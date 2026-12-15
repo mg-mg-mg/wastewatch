@@ -6,6 +6,9 @@ Everything below runs from the repo root with `bun install` already done.
 
 ```bash
 export SENTRY_DSN='https://<key>@o<org>.ingest.us.sentry.io/<project>'
+export WASTEWATCH_BASE_URL='<openai-compatible endpoint>'
+export WASTEWATCH_MODEL='<model id>'
+export WASTEWATCH_API_KEY='<free-tier key>'
 bun run bench --reps 3      # writes bench/results.json and runs/<runId>/ledger.jsonl
 bun run demo                # writes demo/index.html
 open demo/index.html        # or drag it into a browser; it needs no server and no network
@@ -14,9 +17,12 @@ open demo/index.html        # or drag it into a browser; it needs no server and 
 Have two Sentry tabs ready: **Explore → Agents** (Overview / Models / Tools / Conversations) for the
 project, and **Explore → Traces** with the `is_transaction:false` filter and the AI Spans toggle on.
 
-Before recording, confirm the demo page shows real numbers. `—` means no eligible pair of runs
-exists yet: either the bench has no completed, flushed and fully metered pair, or the endpoint
-rejected a request. Open `bench/results.json` and read the counts before narrating anything.
+Play the demo against one real pair. Everything below is a cue, not a guarantee: say what the screen
+shows and skip a point the chosen pair does not exhibit.
+
+Before recording, confirm the demo page shows real numbers. `n/a` means the page has no eligible
+pair of runs yet: either the bench has no completed, flushed and fully metered pair, or that pair has
+no jointly priced cost. Open `bench/results.json` and read the counts before narrating anything.
 
 ## 0:00 - 0:15 · the hook
 
@@ -62,8 +68,8 @@ bun run audit --run <v0 runId>
 ```
 
 Read the four lines that matter: measured input tokens with its coverage, calculated cost, the waste
-estimate, and the first finding with its span ids. Say the sentence on screen: *"This is the same envelope Sentry
-received — the audit is not a second logging path."*
+estimate, and the first finding with its span ids. Say the sentence on screen: *"The audit reads the
+same span items the SDK forwards to Sentry — not a second logging path."*
 
 ## 2:20 - 3:00 · what changed (v1)
 

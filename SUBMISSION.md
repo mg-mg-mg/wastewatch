@@ -78,7 +78,8 @@ be assumed, the number is labelled an assumption instead of being passed off as 
 wall time, input tokens, calculated cost, matched answer facts, v0 vs v1.⟧
 
 **2. What went wrong in v0.** These are the four waste shapes the audit is built to find, and the
-ones the shipped fixtures exercise:
+ones the shipped fixtures exercise. Which of them a given run shows depends on the model's choices,
+so the post quotes the findings of the two run ids it links.
 
 - The same `execute_tool search_logs` call with identical arguments more than once in a run; the
   result is sent to the model again on a later turn (finding: `duplicate_tool_call`, with both span
@@ -90,18 +91,18 @@ ones the shipped fixtures exercise:
   the shipped fault injects three failures on that call, so v0 answers on the fourth attempt while
   v1 gives up after two (finding: `retry_storm` — reported as attempts and wall time, not tokens,
   because a failed attempt inside one batch never reaches the model).
-- An injected malformed argument is sent again unchanged on every later attempt; v0 has no repair
-  instruction (finding: `failed_tool_loop`).
+- An injected malformed argument makes the call fail validation. v0 repeats the same rejected call
+  as five identical rejection spans in one turn with no correction; v1 emits one rejection and adds a
+  correction instruction to the next request (finding: `failed_tool_loop`).
 
 Which of these appear in a real run depends on the model's own choices, so the post will quote the
 findings from the two run ids it links, not from this list.
-
 **3. How the audit shaped v1.** Each change below is traceable to a span:
 
 | fix | what it changes | proof in the trace |
 | --- | --- | --- |
 | per-run result cache | an identical read is served locally and the model gets a short reference, not the payload again | `wastewatch.cache_hit=true`, `wastewatch.source_call_id` |
-| one repair instead of five repeats | a rejected call gets one explicit correction instruction | one rejection span, `wastewatch.repair_instruction=true`, and a following chat that carries the instruction |
+| one repair instead of repeated rejections | a rejected call gets one explicit correction instruction | one rejection span, `wastewatch.repair_instruction=true`, and the next request carrying the instruction |
 | parallel independent reads | sibling tool spans overlap | wall time per turn |
 | 2 attempts, 500 ms apart, on a tool 429 | the rate-limit answer is not hammered | `wastewatch.attempt` = 1, 2 |
 | turn and input budget | the run cannot grow without bound | `wastewatch.stop_reason`, `wastewatch.budget_exceeded` |
@@ -121,9 +122,9 @@ total.
 
 - **Conversations.** One run is one conversation; the title comes from the incident text, so a
   reviewer can open the failing run and read the tool calls in order.
-- **Broken tool calls.** The fixture injects one malformed argument. v0 turns it into five identical
-  red spans in one turn, v1 into one rejection and a repair turn; the Tool Errors widget shows the
-  difference without reading logs.
+- **Broken tool calls.** The fixture injects one malformed argument. v0 produces five identical
+  rejection spans in one turn, v1 a single rejection plus a correction instruction; the Tool Errors
+  widget shows the difference without reading logs.
 - **Wasted tokens.** The audit prints the estimated wasted tokens beside the measured input, names
   the span ids, and separates measured tokens, calculated cost and the estimate so the three can
   never be read as each other.
