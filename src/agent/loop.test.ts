@@ -4,7 +4,7 @@ import { join } from "node:path";
 import * as Sentry from "@sentry/bun";
 import { HARDENED, NAIVE } from "./modes.ts";
 import { runAgent, parseTurn, systemPrompt } from "./loop.ts";
-import { ToolError, tools, type Call, type Input, type ModePolicy, type State } from "./tools.ts";
+import { tools, type Call, type Input, type ModePolicy, type State } from "./tools.ts";
 import { loadFixtures } from "../fixtures/index.ts";
 import { duplicateToolCalls, estimateTokens } from "../audit/detect.ts";
 import { audit } from "../audit/report.ts";
@@ -153,25 +153,79 @@ test("v1 sends a short reference on an identical read and records one cache hit"
   });
 });
 
-test("v1 stops a repeated failure and returns a partial answer", async () => {
+test.each([
+  { policy: HARDENED, turns: 2, toolAttempts: 2 },
+  { policy: NAIVE, turns: 5, toolAttempts: 5 },
+])(
+  "$policy.mode returns a partial answer after $turns identical tool failures",
+  async ({ policy, turns, toolAttempts }) => {
+    const fault = SECOND.faults.rateLimit;
+    if (fault === null) throw new Error("a rate-limit fixture is required");
+    const calls = Array.from({ length: turns }, (_, index) => ({
+      id: `c${index + 1}`,
+      tool: fault.tool,
+      args: fault.args,
+    }));
+    await withLedger(async (runId) => {
+      initSentry({ runId, environment: "test", release: "test" });
+      const input = {
+        ...state(policy, runId).input,
+        fixture: { ...SECOND, faults: { ...SECOND.faults, rateLimit: { ...fault, calls: turns * toolAttempts } } },
+        signal: AbortSignal.timeout(4000),
+      };
+      const scripted = scriptedReplies([
+        ...calls.map((call) => JSON.stringify({ action: "tools", calls: [call] })),
+        '{"action":"final","answer":"done"}',
+      ]);
+      const outcome = await runAgent(input, policy, scripted);
+      await Sentry.flush(5000);
+      expect(outcome).toMatchObject({ stop: "loop", turns, answer: "Run stopped before a final answer (loop)." });
+      const items = await readLedger(runId);
+      const agent = items.find(({ op }) => op === "gen_ai.invoke_agent");
+      expect(agent?.attributes).toMatchObject({
+        "wastewatch.stop_reason": "loop",
+        "wastewatch.failure_count": turns,
+      });
+      expect(items.filter(({ op }) => op === "gen_ai.chat")).toHaveLength(turns);
+      const attempts = items.filter(({ op }) => op === "gen_ai.execute_tool");
+      expect(attempts.map(({ attributes }) => attributes["wastewatch.call_id"])).toEqual(
+        calls.flatMap(({ id }) => Array<string>(toolAttempts).fill(id)),
+      );
+      for (const { attributes, status } of attempts) {
+        expect(status).toBe("error");
+        expect(attributes).toMatchObject({
+          "gen_ai.tool.name": fault.tool,
+          "gen_ai.tool.call.arguments": JSON.stringify(fault.args),
+          "error.type": "429",
+        });
+      }
+    });
+  },
+);
+
+test.each([
+  { reason: "turns", limits: { maxTurns: 1 } },
+  { reason: "input_tokens", limits: { maxInputTokens: 99 } },
+])("the $reason budget stops the agent after one model call", async ({ reason, limits }) => {
   await withLedger(async (runId) => {
     initSentry({ runId, environment: "test", release: "test" });
-    const call: Call = { id: "c1", tool: "service_health", args: { service: "api" } };
-    const stateValue = state(HARDENED, runId);
-    await withAgentSpan(stateValue, async () => {
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        await withToolSpan(stateValue, call, () => Promise.reject(new ToolError("invalid_tool_args", "bad")), {
-          callIndex: 0,
-        }).catch(() => undefined);
-      }
-      return { answer: "partial", stop: "loop" as const, turns: 1 };
-    });
+    const policy = { ...HARDENED, ...limits };
+    const scripted = scriptedReplies([
+      '{"action":"tools","calls":[{"id":"c1","tool":"fetch_runbook","args":{"service":"api"}}]}',
+      '{"action":"final","answer":"done"}',
+    ]);
+    const outcome = await runAgent(state(policy, runId).input, policy, scripted);
     await Sentry.flush(5000);
+    expect(outcome).toMatchObject({ stop: "budget", turns: 1 });
     const items = await readLedger(runId);
-    const failures = items.filter((item) => item.attributes["error.type"] === "invalid_tool_args");
-    expect(failures.length).toBe(2);
-    expect(failures.every((item) => item.status === "error")).toBe(true);
-    expect(failures[0]?.attributes["gen_ai.tool.call.arguments"]).toContain("service");
+    const agent = items.find(({ op }) => op === "gen_ai.invoke_agent");
+    expect(agent?.attributes).toMatchObject({
+      "wastewatch.stop_reason": "budget",
+      "wastewatch.budget_exceeded": reason,
+    });
+    const chats = items.filter(({ op }) => op === "gen_ai.chat");
+    expect(chats).toHaveLength(1);
+    expect(chats[0]?.attributes["gen_ai.usage.input_tokens"]).toBe(100);
   });
 });
 
@@ -371,6 +425,7 @@ test.each([
     expect(String(chat?.attributes["gen_ai.input.messages"])).toContain("triage");
     expect(String(chat?.attributes["gen_ai.tool.definitions"])).toContain("search_logs");
     expect(tool?.attributes["gen_ai.tool.name"]).toBe("search_logs");
+    expect(tool?.attributes["wastewatch.read_only"]).toBe(true);
     expect(tool?.attributes["gen_ai.tool.call.arguments"]).toContain("pool");
     expect(tool?.attributes["gen_ai.tool.call.result"]).toBe("hit");
     expect(tool?.parent_span_id).toBe(agent?.span_id);

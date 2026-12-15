@@ -13,6 +13,7 @@
     "test": "bun test",
     "run": "bun run src/index.ts run",
     "bench": "bun run src/index.ts bench",
+    "cell": "bun run src/index.ts cell",
     "audit": "bun run src/index.ts audit",
     "demo": "bun run src/index.ts demo",
     "check": "bun run typecheck && bun run lint && bun run fmt:check && bun run test"

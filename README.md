@@ -107,17 +107,20 @@ handed to the SDK — and prints (shape shown; the numbers below are illustrativ
 ```
 WasteWatch audit
 spans: 21 · model calls: 5 · tool calls: 6 (failed 4, cache hits 0)
-measured: input 12,431 tokens from 5 of 5 model calls · output 812 tokens
-calculated: cost $0.030382 from published per-million prices for 5 of 5 model calls
-estimated waste: 46 tokens (share: n/a) · $0.000092 at $2/M input tokens
+measured: input 12431 tokens from 5 of 5 model calls · output 812 tokens
+calculated: cost $0.0314 from published per-million prices for 5 of 5 model calls
+estimated waste: 46 tokens (share: 0% of measured input) · $0.000092 at $2/M input tokens
 
 1. [duplicate_tool_call] 46 tokens est.
    search_logs was called again with identical arguments. Its result of 46 estimated tokens appeared in 1 later model call(s).
    spans: 6f2a..., 91bc...
 2. [retry_storm] 0 tokens est.
-   search_logs had 2 consecutive failed attempts during retries, adding 500 ms of wall time.
-   spans: 91bc..., 3d4e...
+   search_logs had 3 consecutive failed attempts during retries, adding 1240 ms of wall time.
+   spans: 3d4e..., 7a91..., b02c...
 ```
+
+The block above is the printed shape, not a benchmark: the labels, the coverage counts and the
+zero-token storm are what the code emits, and your own run replaces the numbers.
 
 - **Measured** = `gen_ai.usage.*` from the spans, counted only from calls that reported it.
 - **Calculated** = money from the published per-million price table for the model the endpoint named,
@@ -154,8 +157,8 @@ benchmark cannot mix two configurations.
 <!-- RESULTS:START -->
 _No benchmark is committed: `bench/results.json` is written by `bun run bench` on your machine and is
 gitignored here, because the numbers belong to the endpoint and model you run. A run needs an
-endpoint that accepts the agent's system prompt (about 3 KB) and its largest tool result (about
-4.4 KB). The keyless anonymous tier of the default endpoint rejects requests that large, so point
+endpoint that accepts the agent's system prompt (about 1.5 KB of catalogue plus the incident) and its
+largest tool result (up to about 4.4 KB). The keyless anonymous tier of the default endpoint rejects requests that large, so point
 `WASTEWATCH_BASE_URL`/`WASTEWATCH_API_KEY` at a free-tier key before quoting any number._
 <!-- RESULTS:END -->
 
@@ -173,19 +176,18 @@ src/
 
 ## Honest notes
 
-- **What is verified in this repo.** `bun test` (31 tests), `tsc --noEmit`, `oxlint --type-aware` and
-  `oxfmt --check` pass; span attributes match the contract table above; a manual-instrumentation
-  spike's spans were confirmed in the Sentry `wastewatch` project's AI Agents dashboard
-  (including the Conversations replay).
+- **What is verified in this repo.** The test suite (`bun test`, 38 tests), `tsc --noEmit`,
+  `oxlint --type-aware` and `oxfmt --check` pass; span attributes match the contract table above; a
+  manual-instrumentation spike's spans were confirmed in the Sentry `wastewatch` project's AI Agents
+  dashboard (including the Conversations replay).
 - **What is not verified yet.** No benchmark against a hosted model is committed, so this repo makes
   no savings or latency claim. Capture the Sentry screenshots and the demo page only after a keyed
   run, and label every number with the run id it came from.
 - **Bun needs manual instrumentation.** On Bun 1.4.5 the Sentry SDK cannot see the OpenAI client's
   diagnostics channel, so `openai` SDK auto-instrumentation yields only `http.client` spans. This
   repo instruments manually, which is also what makes the custom `wastewatch.*` attributes possible.
-- **The keyless default endpoint is small.** Its anonymous tier paces callers and rejects large
-  requests, which is fine for a 2-3 model call triage and not fine for long documents. That is a
-  property of the endpoint, not of the agent.
+- **The keyless default endpoint is small.** Its anonymous tier paces callers and rejects a request
+  as large as a full triage turn, which is a property of the endpoint, not of the agent.
 - **Fixtures are synthetic.** Log lines, health payloads and runbooks are written for this repo; no
   production data is included.
 

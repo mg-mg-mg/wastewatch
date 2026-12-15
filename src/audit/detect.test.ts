@@ -88,6 +88,21 @@ test("a failed repeat of a successful tool call is not a duplicate", () => {
   expect(duplicateToolCalls([tool("t1", 1, "search_logs", "{}", "logs"), failed])).toHaveLength(0);
 });
 
+test.each([{}, { "wastewatch.read_only": false }])(
+  "timeline writes accrue no duplicate or bloat charge (%j)",
+  (extra) => {
+    const args = '{"service":"api","note":"pool recovered"}';
+    const report = audit([
+      tool("t1", 1, "post_timeline", args, "ok", extra),
+      tool("t2", 2, "post_timeline", args, "ok", extra),
+      chat("c3", 3, 2, { t2: "ok" }),
+      chat("c4", 4, 2, { t2: "ok" }),
+    ]);
+    expect(report.findings).toHaveLength(0);
+    expect(report.measured.estWastedTokens).toBe(0);
+  },
+);
+
 test("a duplicate result is charged once per responding model turn", () => {
   const payload = "log lines";
   const repeats = [tool("t1", 1, "search_logs", "{}", payload), tool("t2", 2, "search_logs", "{}", payload)];
@@ -169,7 +184,7 @@ test("context bloat uses the next chat's usage and counts only verified copies a
   expect(contextBloat([source, chat("c0", 1.5, 2000), next, later])).toHaveLength(0);
 });
 
-test("a bare reference requires its own response and an existing source tool span", () => {
+test("a bare source call ID earns no context bloat charge even with its source span", () => {
   const reference = "cached: same result as call c1 (3184 chars)";
   const hit = tool("t2", 2, "fetch_runbook", "{}", reference, {
     "wastewatch.call_id": "c2",
@@ -184,7 +199,22 @@ test("a bare reference requires its own response and an existing source tool spa
   ];
   expect(contextBloat(items)).toHaveLength(0);
   const source = tool("t1", 1, "fetch_runbook", "{}", "original result", { "wastewatch.call_id": "c1" });
-  expect(contextBloat([source, ...items])).toMatchObject([{ tokens_wasted_est: estimateTokens(reference) }]);
+  expect(contextBloat([source, ...items])).toHaveLength(0);
+});
+
+test("a full cache reference is charged once when repeated after its first delivery", () => {
+  const reference = "cached: same result as call c1 (3184 chars)";
+  const hit = tool("t2", 2, "fetch_runbook", "{}", reference, {
+    "wastewatch.call_id": "c2",
+    "wastewatch.cache_hit": true,
+    "wastewatch.source_call_id": "c1",
+    "wastewatch.read_only": true,
+  });
+  const first = chat("c3", 3, 20, { c2: reference });
+  expect(contextBloat([hit, first])).toHaveLength(0);
+  expect(contextBloat([hit, first, chat("c4", 4, 20, { c2: reference })])).toMatchObject([
+    { tokens_wasted_est: estimateTokens(reference) },
+  ]);
 });
 
 test("flat and unparseable chat inputs cannot prove delivery of escaped result text", () => {

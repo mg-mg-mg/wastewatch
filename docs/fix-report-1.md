@@ -14,7 +14,7 @@
 
 ## Round 2
 
-**A** Only successful reads enter duplicate detection. The checkout-429 recovery test in `src/agent/loop.test.ts` verifies that two failed attempts followed by a successful read and one delivery produce zero estimated waste.
+**A** The checkout-429 recovery test in `src/agent/loop.test.ts` verifies that two failed attempts followed by a successful read and one delivery produce zero estimated waste. Round 2 excluded failed calls and cache hits from duplicate detection. Round 3 restricts it to reads.
 
 **B** The audit counts verified structured responses once per responding turn. The duplicate and context bloat tests in `src/audit/detect.test.ts` cover failed attempts, repeated turns, missing reference sources, escaped text and the free first delivery.
 
@@ -25,3 +25,18 @@
 **E** Input and cost medians require completed, flushed runs with usage on every chat. The comparison test in `src/bench.test.ts` checks coverage counts, zero eligible pairs with an unavailable delta, and a single fixture and repetition pair with 50% less input. It verifies that model, endpoint and temperature mismatches leave the saved results intact.
 
 **F** Each cell has a 300-second deadline, configurable through `WASTEWATCH_RUN_TIMEOUT_MS`. The stalled-cell test in `src/bench.test.ts` stalls the second v0 chat, verifies that the failed record retains both attempted turns and checks that v1 finishes.
+
+## Round 3
+
+1. Delivery requires the full result text. The bare source call ID and full cache reference tests in `src/audit/detect.test.ts` verify zero charge for the ID and one charge for the full resend.
+2. Duplicate and bloat findings exclude timeline writes. The timeline write test in `src/audit/detect.test.ts` checks both current and legacy span attributes, and the span contract test checks the read marker in the ledger.
+3. Bench and demo comparisons use common fully metered pairs. The comparison test in `src/bench.test.ts` checks the 120/60 pair, per-mode coverage, and unavailable cost when pricing is incomplete.
+4. The `cell` script routes to the CLI. Running `bun run cell` without flags reaches its argument validation, and the attribution description above reflects the round when writes were excluded.
+
+## Round 4
+
+1. The scripted failure-guard test repeats the same rate-limited tool and arguments. The outcome returns a partial answer with `stop: "loop"` after two failed calls in v1 and five in v0. The ledger records the failure count and the failed attempts within each call.
+2. The turn-budget test sets `maxTurns` to 1 and verifies a budget stop after one chat, with `wastewatch.budget_exceeded=turns` in the ledger.
+3. The input-budget test sets `maxInputTokens` to 99 and verifies a budget stop after the first chat reports 100 input tokens, with `wastewatch.budget_exceeded=input_tokens` in the ledger.
+
+The installed Sentry Fetch integration checks `tracePropagationTargets` before adding headers. The empty list matches no URLs and keeps `sentry-trace` and `baggage` off outbound requests, including model calls with the local ledger configuration.

@@ -32,7 +32,8 @@ OpenAI-compatible chat endpoint.
 
 - Demo page (static HTML, no login, no server): ⟦DEMO_LINK⟧
 - Reproduce locally: `bun install && bun run bench && bun run demo` (the benchmark needs
-  `WASTEWATCH_BASE_URL` / `WASTEWATCH_API_KEY` pointing at an endpoint that accepts a 3–4 KB prompt)
+  `WASTEWATCH_BASE_URL` / `WASTEWATCH_API_KEY` pointing at an endpoint that accepts a 1.5 KB system
+  prompt and a 4.4 KB tool result)
 
 ## Code
 
@@ -85,10 +86,10 @@ ones the shipped fixtures exercise:
 - `execute_tool fetch_runbook` returns a 3–4 KB runbook that stays in the conversation, so every
   later `chat` span carries it again (finding: `context_bloat`, reported when the result is at least
   40% of the following request and is re-sent after its first delivery).
-- The fixture answers a tool call with 429. v0 tries five times with no delay, so three injected
-  failures are answered by three immediate retries before the call succeeds on the fourth attempt
-  (finding: `retry_storm` — reported as attempts and wall time, not tokens, because a failed attempt
-  inside one batch never reaches the model).
+- The fixture answers a tool call with 429. v0 allows up to five immediate attempts with no delay;
+  the shipped fault injects three failures on that call, so v0 answers on the fourth attempt while
+  v1 gives up after two (finding: `retry_storm` — reported as attempts and wall time, not tokens,
+  because a failed attempt inside one batch never reaches the model).
 - An injected malformed argument is sent again unchanged on every later attempt; v0 has no repair
   instruction (finding: `failed_tool_loop`).
 
@@ -100,7 +101,7 @@ findings from the two run ids it links, not from this list.
 | fix | what it changes | proof in the trace |
 | --- | --- | --- |
 | per-run result cache | an identical read is served locally and the model gets a short reference, not the payload again | `wastewatch.cache_hit=true`, `wastewatch.source_call_id` |
-| one repair instead of five repeats | a rejected call gets one explicit correction instruction | one rejection span plus `wastewatch.repair_instruction=true` |
+| one repair instead of five repeats | a rejected call gets one explicit correction instruction | one rejection span, `wastewatch.repair_instruction=true`, and a following chat that carries the instruction |
 | parallel independent reads | sibling tool spans overlap | wall time per turn |
 | 2 attempts, 500 ms apart, on a tool 429 | the rate-limit answer is not hammered | `wastewatch.attempt` = 1, 2 |
 | turn and input budget | the run cannot grow without bound | `wastewatch.stop_reason`, `wastewatch.budget_exceeded` |

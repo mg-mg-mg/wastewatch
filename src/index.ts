@@ -134,15 +134,17 @@ async function commandBench(args: readonly string[]): Promise<number> {
     fixtures,
     log: (line) => console.log(line),
   });
-  const summary = results.summary;
-  console.log("");
+  const { summary, paired } = results;
+  const count = paired?.pairs ?? 0;
+  console.log(`\nMedians use ${count} fully metered fixture/repetition ${count === 1 ? "pair" : "pairs"}.`);
   console.log(
-    "mode          runs  evidence  metered  failed runs  in(med)  out(med)  cost(med)  wall(med)  failed tools  cache  matched",
+    "mode          runs/metered  evidence  priced  failed runs  in(med)  out(med)  cost(med)  wall(med)  failed tools  cache  matched",
   );
   for (const mode of ["v0-naive", "v1-hardened"] as const) {
     const row = summary[mode];
+    const comparison = paired?.[mode];
     console.log(
-      `${mode.padEnd(13)} ${String(row.runs).padStart(4)}  ${String(row.evidenceRuns).padStart(8)}  ${String(row.meteredRuns).padStart(7)}  ${String(row.failedRuns).padStart(11)}  ${String(row.medianInputTokens ?? "-").padStart(7)}  ${String(row.medianOutputTokens ?? "-").padStart(8)}  ${(row.medianCostUsd === null ? "-" : row.medianCostUsd.toFixed(6)).padStart(9)}  ${String(row.medianWallMs ?? "-").padStart(9)}  ${String(row.totalFailedTools).padStart(12)}  ${String(row.totalCacheHits).padStart(5)}  ${String(row.medianMatched ?? "-").padStart(7)}`,
+      `${mode.padEnd(13)} ${`${row.runs}/${row.meteredRuns}`.padStart(12)}  ${String(row.evidenceRuns).padStart(8)}  ${String(row.pricedRuns).padStart(6)}  ${String(row.failedRuns).padStart(11)}  ${String(comparison?.medianInputTokens ?? "n/a").padStart(7)}  ${String(comparison?.medianOutputTokens ?? "n/a").padStart(8)}  ${(comparison?.medianCostUsd?.toFixed(6) ?? "n/a").padStart(9)}  ${String(comparison?.medianWallMs ?? "n/a").padStart(9)}  ${String(comparison?.totalFailedTools ?? "n/a").padStart(12)}  ${String(comparison?.totalCacheHits ?? "n/a").padStart(5)}  ${String(comparison?.medianMatched ?? "n/a").padStart(7)}`,
     );
   }
   console.log("\nwrote bench/results.json");
@@ -214,7 +216,7 @@ async function main(argv: readonly string[]): Promise<number> {
     }
     case "summary": {
       const fixtures = loadFixturesFor(undefined);
-      console.log(JSON.stringify({ fixtures: fixtures.length, summary: summarize([]) }, null, 2));
+      console.log(JSON.stringify({ fixtures: fixtures.length, ...summarize([]) }, null, 2));
       return 0;
     }
     default:

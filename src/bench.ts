@@ -37,6 +37,7 @@ const RunSchema = z
     turns: z.number(),
     chats: z.number(),
     chatsWithUsage: z.int().nonnegative().default(0),
+    chatsWithPrice: z.int().nonnegative().optional(),
     tools: z.number(),
     failedTools: z.number(),
     cacheHits: z.number(),
@@ -62,7 +63,12 @@ const RunSchema = z
       ),
     answer: z.string(),
   })
-  .transform((run) => ({ ...run, completed: run.completed ?? (run.stop === "final" && run.failure === null) }));
+  .transform((run) => ({
+    ...run,
+    completed: run.completed ?? (run.stop === "final" && run.failure === null),
+    // A legacy aggregate only proves full price coverage for a single chat.
+    chatsWithPrice: run.chatsWithPrice ?? (run.chats === 1 && run.costUsd !== null ? 1 : 0),
+  }));
 
 export type RunRecord = z.infer<typeof RunSchema>;
 
@@ -70,7 +76,9 @@ export type ModeSummary = {
   runs: number;
   evidenceRuns: number;
   meteredRuns: number;
+  pricedRuns: number;
   failedRuns: number;
+  pairedRuns: number;
   medianInputTokens: number | null;
   medianOutputTokens: number | null;
   medianCostUsd: number | null;
@@ -97,7 +105,7 @@ export const ResultsSchema = z
     ...results,
     endpoint: endpointOrigin(results.endpoint),
     endpointFingerprint: results.endpointFingerprint ?? endpointFingerprint(results.endpoint),
-    summary: summarize(results.runs),
+    ...summarize(results.runs),
   }));
 
 export type Results = z.infer<typeof ResultsSchema>;
@@ -209,6 +217,7 @@ export async function runOne(
     turns: outcome?.turns ?? new Set(chats.map(({ attributes }) => attributes["wastewatch.turn"])).size,
     chats: measured.chats,
     chatsWithUsage: measured.chatsWithUsage,
+    chatsWithPrice: chats.filter(({ attributes }) => typeof attributes["gen_ai.cost.total_tokens"] === "number").length,
     tools: measured.tools,
     failedTools: measured.failedTools,
     cacheHits: measured.cacheHits,
@@ -271,7 +280,7 @@ export async function appendRun(input: RunRecord): Promise<Results> {
     endpointFingerprint: fingerprint,
     temperature: record.temperature,
     reps: Math.max(...runs.map((run) => run.repetition)),
-    summary: summarize(runs),
+    ...summarize(runs),
     runs,
   };
   await mkdir("bench", { recursive: true });
@@ -279,23 +288,44 @@ export async function appendRun(input: RunRecord): Promise<Results> {
   return results;
 }
 
-export function isMeteredRun(run: RunRecord): boolean {
+function isMeteredRun(run: RunRecord): boolean {
   return run.completed && run.sent && run.chats > 0 && run.chatsWithUsage === run.chats;
 }
 
-export function summarize(runs: readonly RunRecord[]): Record<Mode, ModeSummary> {
-  const build = (mode: Mode): ModeSummary => {
-    const modeRuns = runs.filter((run) => run.mode === mode);
+export function meteredPairs(runs: readonly RunRecord[]): [RunRecord, RunRecord][] {
+  const metered = runs.filter(isMeteredRun);
+  const pairs: [RunRecord, RunRecord][] = [];
+  const matched = new Set<RunRecord>();
+  for (const before of metered) {
+    if (before.mode !== "v0-naive") continue;
+    const after = metered.find(
+      (run) => run.mode === "v1-hardened" && run.fixtureId === before.fixtureId && run.repetition === before.repetition,
+    );
+    if (after === undefined || matched.has(after)) continue;
+    matched.add(after);
+    pairs.push([before, after]);
+  }
+  return pairs;
+}
+
+export function summarize(runs: readonly RunRecord[]) {
+  const pairs = meteredPairs(runs);
+  const build = (modeRuns: readonly RunRecord[]): ModeSummary => {
     const group = modeRuns.filter((run) => run.completed && run.sent);
     const metered = modeRuns.filter(isMeteredRun);
+    const prices = metered.flatMap((run) =>
+      run.chatsWithPrice === run.chats && run.costUsd !== null ? [run.costUsd] : [],
+    );
     return {
       runs: modeRuns.length,
       evidenceRuns: group.length,
       meteredRuns: metered.length,
+      pricedRuns: prices.length,
       failedRuns: modeRuns.filter((run) => !run.completed).length,
+      pairedRuns: pairs.length,
       medianInputTokens: median(metered.map((run) => run.inputTokens)),
-      medianOutputTokens: median(group.map((run) => run.outputTokens)),
-      medianCostUsd: median(metered.flatMap((run) => (run.costUsd === null ? [] : [run.costUsd]))),
+      medianOutputTokens: median(metered.map((run) => run.outputTokens)),
+      medianCostUsd: median(prices),
       medianWallMs: median(group.map((run) => run.wallMs)),
       p95ChatMs: percentile(
         group.flatMap((run) => run.chatDurationsMs),
@@ -308,7 +338,18 @@ export function summarize(runs: readonly RunRecord[]): Record<Mode, ModeSummary>
       medianWastedTokens: median(group.map((run) => run.estWastedTokens)),
     };
   };
-  return { "v0-naive": build("v0-naive"), "v1-hardened": build("v1-hardened") };
+  const summary = {
+    "v0-naive": build(runs.filter((run) => run.mode === "v0-naive")),
+    "v1-hardened": build(runs.filter((run) => run.mode === "v1-hardened")),
+  };
+  if (pairs.length === 0) return { summary, paired: null };
+  const v0 = build(pairs.map(([before]) => before));
+  const v1 = build(pairs.map(([, after]) => after));
+  if (v0.pricedRuns !== pairs.length || v1.pricedRuns !== pairs.length) {
+    v0.medianCostUsd = null;
+    v1.medianCostUsd = null;
+  }
+  return { summary, paired: { pairs: pairs.length, "v0-naive": v0, "v1-hardened": v1 } };
 }
 
 export async function bench(options: BenchOptions): Promise<Results> {
@@ -327,7 +368,7 @@ export async function bench(options: BenchOptions): Promise<Results> {
     endpointFingerprint: endpointFingerprint(options.baseUrl),
     temperature: options.temperature,
     reps: options.reps,
-    summary: summarize(runs),
+    ...summarize(runs),
     runs,
   };
   await mkdir("bench", { recursive: true });

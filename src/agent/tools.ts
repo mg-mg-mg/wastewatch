@@ -26,8 +26,8 @@ export type ModePolicy = {
   invalidArgs: "repeat" | "repair";
   stopAtSameFailure: 5 | 2;
   independentCalls: "serial" | "parallel";
-  maxTurns: 8 | null;
-  maxInputTokens: 60000 | null;
+  maxTurns: number | null;
+  maxInputTokens: number | null;
   retries429: 5 | 2;
   delayMs429: 0 | 500;
 };

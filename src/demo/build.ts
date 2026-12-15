@@ -1,7 +1,7 @@
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { audit } from "../audit/report.ts";
-import { isMeteredRun, ResultsSchema, summarize, type RunRecord } from "../bench.ts";
+import { meteredPairs, ResultsSchema } from "../bench.ts";
 import { readLedger, type Item } from "../telemetry/ledger.ts";
 
 function escapeHtml(value: string): string {
@@ -76,19 +76,6 @@ function waterfall(items: readonly Item[], title: string): string {
   return `<section><h3>${escapeHtml(title)}</h3><div class="waterfall">${bars}</div></section>`;
 }
 
-function meteredPairs(runs: readonly RunRecord[]): [RunRecord, RunRecord][] {
-  const metered = runs.filter(isMeteredRun);
-  const pairs: [RunRecord, RunRecord][] = [];
-  for (const before of metered) {
-    if (before.mode !== "v0-naive") continue;
-    const after = metered.find(
-      (run) => run.mode === "v1-hardened" && run.fixtureId === before.fixtureId && run.repetition === before.repetition,
-    );
-    if (after !== undefined) pairs.push([before, after]);
-  }
-  return pairs;
-}
-
 function findingsBlock(text: string): string {
   return `<pre class="audit">${escapeHtml(text)}</pre>`;
 }
@@ -97,39 +84,40 @@ export async function buildDemo(): Promise<string> {
   const raw: unknown = await Bun.file(join("bench", "results.json")).json();
   const results = ResultsSchema.parse(raw);
   const fixtureCount = new Set(results.runs.map((run) => run.fixtureId)).size;
-  const pairs = meteredPairs(results.runs);
-  const [naive, hardened] = pairs[0] ?? [];
-  const paired = summarize(pairs.flat());
-  const v0 = paired["v0-naive"];
-  const v1 = paired["v1-hardened"];
+  const [naive, hardened] = meteredPairs(results.runs)[0] ?? [];
+  const v0 = results.paired?.["v0-naive"];
+  const v1 = results.paired?.["v1-hardened"];
+  const pairs = results.paired?.pairs ?? 0;
   const allV0 = results.summary["v0-naive"];
   const allV1 = results.summary["v1-hardened"];
+  const beforeInput = v0?.medianInputTokens ?? null;
+  const afterInput = v1?.medianInputTokens ?? null;
   const saving =
-    v0.medianInputTokens !== null && v1.medianInputTokens !== null && v0.medianInputTokens > 0
-      ? Math.round((1 - v1.medianInputTokens / v0.medianInputTokens) * 100)
+    beforeInput !== null && beforeInput > 0 && afterInput !== null
+      ? Math.round((1 - afterInput / beforeInput) * 100)
       : null;
   const inputDelta = saving === null ? "n/a" : `${Math.abs(saving)}% ${saving < 0 ? "more" : "less"}`;
+  const beforeCost = v0?.medianCostUsd ?? null;
+  const afterCost = v1?.medianCostUsd ?? null;
+  const costChange = beforeCost === null || afterCost === null ? null : afterCost - beforeCost;
+  const costDelta =
+    costChange === null
+      ? "n/a"
+      : costChange === 0
+        ? "Same cost"
+        : `${usd(Math.abs(costChange))} ${costChange > 0 ? "more" : "less"}`;
 
   const cards = [
-    ["Input tokens / run (median)", num(v0.medianInputTokens), num(v1.medianInputTokens), inputDelta],
-    ["Cost / run (median)", usd(v0.medianCostUsd), usd(v1.medianCostUsd), ""],
-    ["Wall time / run (median)", ms(v0.medianWallMs), ms(v1.medianWallMs), ""],
+    ["Input tokens / run (median)", num(beforeInput), num(afterInput), inputDelta],
+    ["Cost / run (median)", usd(beforeCost), usd(afterCost), costDelta],
+    ["Wall time / run (median)", ms(v0?.medianWallMs ?? null), ms(v1?.medianWallMs ?? null), ""],
     ["Completed runs with flushed traces", String(allV0.evidenceRuns), String(allV1.evidenceRuns), ""],
     ["Fully metered runs", String(allV0.meteredRuns), String(allV1.meteredRuns), ""],
+    ["Fully priced runs", String(allV0.pricedRuns), String(allV1.pricedRuns), ""],
     ["Incomplete runs", String(allV0.failedRuns), String(allV1.failedRuns), ""],
-    [
-      "Failed tool calls",
-      num(pairs.length === 0 ? null : v0.totalFailedTools),
-      num(pairs.length === 0 ? null : v1.totalFailedTools),
-      "",
-    ],
-    [
-      "Cache hits",
-      num(pairs.length === 0 ? null : v0.totalCacheHits),
-      num(pairs.length === 0 ? null : v1.totalCacheHits),
-      "",
-    ],
-    ["Answer facts matched (median)", num(v0.medianMatched), num(v1.medianMatched), ""],
+    ["Failed tool calls", num(v0?.totalFailedTools ?? null), num(v1?.totalFailedTools ?? null), ""],
+    ["Cache hits", num(v0?.totalCacheHits ?? null), num(v1?.totalCacheHits ?? null), ""],
+    ["Answer facts matched (median)", num(v0?.medianMatched ?? null), num(v1?.medianMatched ?? null), ""],
   ]
     .map(
       ([name, left, right, note]) =>
@@ -198,13 +186,13 @@ code{background:#0b0d13;border:1px solid #232734;border-radius:5px;padding:1px 5
 
 <div class="hero">
   <div><span>Input tokens / run</span><b>${inputDelta}</b><span>v0 → v1 median</span></div>
-  <div><span>Cost / run</span><b>${usd(v1.medianCostUsd)}</b><span>v1 median (${escapeHtml(usd(v0.medianCostUsd))} in v0)</span></div>
-  <div><span>Wall time / run</span><b>${ms(v1.medianWallMs)}</b><span>v1 median (${escapeHtml(ms(v0.medianWallMs))} in v0)</span></div>
-  <div><span>Failed tool calls</span><b>${num(pairs.length === 0 ? null : v1.totalFailedTools)}</b><span>v1 total (${num(pairs.length === 0 ? null : v0.totalFailedTools)} in v0)</span></div>
+  <div><span>Cost / run</span><b>${costDelta}</b><span>v0 → v1 median</span></div>
+  <div><span>Wall time / run</span><b>${ms(v1?.medianWallMs ?? null)}</b><span>v1 median (${escapeHtml(ms(v0?.medianWallMs ?? null))} in v0)</span></div>
+  <div><span>Failed tool calls</span><b>${num(v1?.totalFailedTools ?? null)}</b><span>v1 total (${num(v0?.totalFailedTools ?? null)} in v0)</span></div>
 </div>
 
 <h2>What the traces showed</h2>
-<p>Comparison uses ${pairs.length} fully metered ${pairs.length === 1 ? "pair" : "pairs"} with completed runs and flushed traces.</p>
+<p>Comparison uses ${pairs} fully metered ${pairs === 1 ? "pair" : "pairs"} with completed runs and flushed traces.</p>
 <table>
 <tr><th>Metric</th><th>v0 naive</th><th>v1 hardened</th><th></th></tr>
 ${cards}

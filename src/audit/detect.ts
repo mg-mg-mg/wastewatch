@@ -48,6 +48,13 @@ function isTool(item: Item): boolean {
   return item.op === "gen_ai.execute_tool";
 }
 
+function isReadOnly(item: Item): boolean {
+  const readOnly = item.attributes["wastewatch.read_only"];
+  return readOnly === undefined
+    ? (string(item, "gen_ai.tool.name") ?? item.name.replace(/^execute_tool /u, "")) !== "post_timeline"
+    : readOnly === true;
+}
+
 function isChat(item: Item): boolean {
   return item.op === "gen_ai.chat";
 }
@@ -119,15 +126,6 @@ function resentChats(items: readonly Item[], toolSpan: Item): number {
   ) {
     return 0;
   }
-  const hasSource =
-    sourceId !== null &&
-    items.some(
-      (item) =>
-        item !== toolSpan &&
-        isTool(item) &&
-        item.trace_id === toolSpan.trace_id &&
-        string(item, "wastewatch.call_id") === sourceId,
-    );
   const matchedTurns = new Set<number | string>();
   for (const chat of laterChats(items, toolSpan)) {
     const turnKey = number(chat, "wastewatch.turn") ?? chat.span_id;
@@ -151,9 +149,7 @@ function resentChats(items: readonly Item[], toolSpan: Item): number {
         (toolTurn === null || turn === 0 || turn === toolTurn) &&
         parts.some(
           ({ type, id, content }) =>
-            type === "tool_call_response" &&
-            (callId === null || id === callId) &&
-            (content === result || (hasSource && content === sourceId)),
+            type === "tool_call_response" && (callId === null || id === callId) && content === result,
         )
       );
     });
@@ -190,7 +186,7 @@ export function duplicateToolCalls(items: readonly Item[]): Finding[] {
   const findings: Finding[] = [];
   for (const call of toolCalls(items)) {
     const item = call.at(-1);
-    if (item === undefined || failed(item) || flag(item, "wastewatch.cache_hit")) continue;
+    if (item === undefined || !isReadOnly(item) || failed(item) || flag(item, "wastewatch.cache_hit")) continue;
     const key = `${item.trace_id}|${toolKey(item)}`;
     const first = seen.get(key);
     if (first === undefined) {
@@ -254,7 +250,7 @@ export function contextBloat(items: readonly Item[], share = 0.4, duplicates = d
   const claimed = new Set(duplicates.map(({ span_ids }) => span_ids[1]));
   for (const call of toolCalls(items)) {
     const item = call.at(-1);
-    if (item === undefined || claimed.has(item.span_id)) continue;
+    if (item === undefined || !isReadOnly(item) || claimed.has(item.span_id)) continue;
     const resultTokens = estimateTokens(resultText(item));
     if (resultTokens === 0) continue;
     const followUp = laterChats(items, item)[0];

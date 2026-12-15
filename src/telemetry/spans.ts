@@ -201,6 +201,7 @@ export function withToolSpan(
         "wastewatch.attempt": attempt,
         "wastewatch.call_id": call.id,
         "wastewatch.call_index": callIndex,
+        "wastewatch.read_only": call.tool !== "post_timeline",
         "gen_ai.tool.name": call.tool,
         "gen_ai.tool.call.arguments": JSON.stringify(call.args) ?? "null",
       },

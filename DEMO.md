@@ -14,9 +14,9 @@ open demo/index.html        # or drag it into a browser; it needs no server and 
 Have two Sentry tabs ready: **Explore → Agents** (Overview / Models / Tools / Conversations) for the
 project, and **Explore → Traces** with the `is_transaction:false` filter and the AI Spans toggle on.
 
-Before recording, confirm the demo page shows real numbers (it prints `—` when the bench has no
-completed runs). If it still shows `—`, the endpoint rejected the prompt size; fix the endpoint first
-and do not narrate a number you do not have.
+Before recording, confirm the demo page shows real numbers. `—` means no eligible pair of runs
+exists yet: either the bench has no completed, flushed and fully metered pair, or the endpoint
+rejected a request. Open `bench/results.json` and read the counts before narrating anything.
 
 ## 0:00 - 0:15 · the hook
 
@@ -26,7 +26,9 @@ and do not narrate a number you do not have.
 >
 > Input tokens / run: **v0 → v1** · Cost / run: **v0 → v1** · Wall time / run: **v0 → v1** · Failed tool calls: **N → M**
 >
-> Read the four numbers from the page; they are the medians over the completed v0 and v1 runs.
+> Read the paired numbers from the page: the input-token change and the cost change are shown only
+> for fixture+repetition pairs where both modes are completed, flushed and fully metered; the two
+> medians beside them are the per-mode wall times.
 
 Say the one sentence: *"Same fixtures, same model, same prompt. The only thing that changed is what
 the traces taught it."*
@@ -69,8 +71,8 @@ Switch to the v1 column of the demo page and the v1 trace in Sentry:
 
 - identical `search_logs` call → one span with `wastewatch.cache_hit=true` and a short reference in
   the model's input instead of the payload
-- one rejected call plus `wastewatch.repair_instruction=true` instead of five identical failures
-- a tool 429 tried twice, 500 ms apart, instead of five times at once
+- one rejected call plus `wastewatch.repair_instruction=true` instead of five identical rejection spans
+- a tool 429 tried twice, 500 ms apart, instead of up to five immediate attempts
 - overlapping sibling spans where reads were independent
 - `wastewatch.stop_reason=final`, turns and input tokens both lower
 

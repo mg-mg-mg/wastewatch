@@ -44,6 +44,7 @@ test("benchmark compares fully metered pairs and refuses to merge different conf
       completed: true,
       chats: 1,
       chatsWithUsage: 1,
+      chatsWithPrice: 1,
       endpoint: "https://api.groq.com",
     });
     expect(before1.costUsd).toBe(0.0001625);
@@ -78,7 +79,7 @@ test("benchmark compares fully metered pairs and refuses to merge different conf
     const before2 = await runOne(fixture, "v0-naive", 2, options);
     fetch.mockImplementationOnce(stub(() => success(60)));
     const after2 = await runOne(fixture, "v1-hardened", 2, options);
-    const summary = summarize([
+    const { summary, paired } = summarize([
       { ...before1, chatDurationsMs: Array<number>(20).fill(10), p95ChatMs: 10 },
       { ...before2, chatDurationsMs: [90], p95ChatMs: 90 },
       failed,
@@ -86,21 +87,47 @@ test("benchmark compares fully metered pairs and refuses to merge different conf
       { ...unmetered, costUsd: 0, wallMs: after2.wallMs, chatDurationsMs: after2.chatDurationsMs },
       after2,
     ]);
-    expect(summary["v0-naive"].p95ChatMs).toBe(10);
+    expect(summary["v0-naive"]).toMatchObject({
+      meteredRuns: 2,
+      pricedRuns: 2,
+      pairedRuns: 1,
+      medianInputTokens: 100,
+      p95ChatMs: 10,
+    });
     expect(summary["v1-hardened"]).toMatchObject({
       runs: 4,
       evidenceRuns: 2,
       meteredRuns: 1,
+      pricedRuns: 1,
       failedRuns: 1,
+      pairedRuns: 1,
       medianInputTokens: 60,
+      medianOutputTokens: 10,
       medianCostUsd: after2.costUsd,
       medianWallMs: after2.wallMs,
       p95ChatMs: after2.p95ChatMs,
     });
+    expect(paired).toMatchObject({
+      pairs: 1,
+      "v0-naive": {
+        medianInputTokens: 120,
+        medianOutputTokens: 10,
+        medianWallMs: before2.wallMs,
+        medianCostUsd: before2.costUsd,
+      },
+      "v1-hardened": {
+        medianInputTokens: 60,
+        medianOutputTokens: 10,
+        medianWallMs: after2.wallMs,
+        medianCostUsd: after2.costUsd,
+      },
+    });
+    expect(summarize([before2, { ...before2 }, after2]).paired?.pairs).toBe(1);
 
     await appendRun(before1);
     await appendRun({ ...unmetered, repetition: 1 });
-    await appendRun({ ...after2, fixtureId: "api-db-pool", repetition: 1 });
+    const unmatched = await appendRun({ ...after2, fixtureId: "api-db-pool", repetition: 1 });
+    expect(unmatched.paired).toBeNull();
     const noPair = await Bun.file(await buildDemo()).text();
     expect(noPair).toContain("Comparison uses 0 fully metered pairs");
     expect(noPair).toContain("<b>n/a</b><span>v0 → v1 median</span>");
@@ -131,7 +158,7 @@ test("benchmark compares fully metered pairs and refuses to merge different conf
         ...results,
         endpoint: options.baseUrl,
         runs: [
-          { ...before1, chatsWithUsage: undefined },
+          { ...before1, chatsWithUsage: undefined, chatsWithPrice: undefined },
           {
             ...failed,
             endpoint: options.baseUrl,
@@ -144,6 +171,7 @@ test("benchmark compares fully metered pairs and refuses to merge different conf
     );
     const legacy = ResultsSchema.parse(await Bun.file("bench/results.json").json());
     expect(legacy.summary["v0-naive"]).toMatchObject({ evidenceRuns: 1, meteredRuns: 0, medianInputTokens: null });
+    expect(legacy.runs[0]?.chatsWithPrice).toBe(1);
     for (const run of [before1, unsent, before2, after2]) await appendRun(run);
     const persisted = await Bun.file("bench/results.json").text();
     const html = await Bun.file(await buildDemo()).text();
@@ -156,10 +184,24 @@ test("benchmark compares fully metered pairs and refuses to merge different conf
     expect(html).toContain("5 recorded runs");
     expect(html).toContain("Comparison uses 1 fully metered pair");
     expect(html).toContain("<b>50% less</b><span>v0 → v1 median</span>");
+    expect(html).toContain("<b>$0.00008 less</b><span>v0 → v1 median</span>");
     expect(html).toContain(before2.runId);
     expect(html).toContain(after2.runId);
     expect(html).not.toContain(before1.runId);
     expect(html).not.toContain(unsent.runId);
+
+    await appendRun({ ...after2, repetition: 1, costUsd: null, chatsWithPrice: 0 });
+    const staggeredPrices = await appendRun({ ...before2, chats: 2, chatsWithUsage: 2, chatsWithPrice: 1 });
+    expect(staggeredPrices.summary["v0-naive"].pricedRuns).toBe(1);
+    expect(staggeredPrices.summary["v1-hardened"].pricedRuns).toBe(1);
+    expect(staggeredPrices.paired).toMatchObject({
+      pairs: 2,
+      "v0-naive": { medianCostUsd: null },
+      "v1-hardened": { medianCostUsd: null },
+    });
+    const unpricedDemo = await Bun.file(await buildDemo()).text();
+    expect(unpricedDemo).toContain("<span>Cost / run</span><b>n/a</b>");
+    expect(unpricedDemo).toContain("<th>Cost / run (median)</th><td>n/a</td><td>n/a</td>");
   } finally {
     if (previousPrice === undefined) delete process.env.WASTEWATCH_ASSUME_PRICE;
     else process.env.WASTEWATCH_ASSUME_PRICE = previousPrice;
