@@ -1,0 +1,101 @@
+import { z } from "zod";
+
+export type Message = { role: "system" | "user" | "assistant"; content: string };
+export type Request = {
+  baseUrl: string;
+  model: string;
+  temperature: number;
+  messages: readonly Message[];
+  maxTokens?: number;
+  provider?: string;
+};
+export type Usage = { input: number; output: number };
+export type Reply = { text: string; model: string; finishReason: string; usage: Usage | null };
+
+const Completion = z.object({
+  model: z.string().trim().min(1),
+  choices: z
+    .tuple([
+      z.object({
+        message: z.object({ content: z.string() }),
+        finish_reason: z.string().trim().min(1),
+      }),
+    ])
+    .rest(z.unknown()),
+  usage: z
+    .object({
+      prompt_tokens: z.int().nonnegative(),
+      completion_tokens: z.int().nonnegative(),
+    })
+    .nullish(),
+});
+
+type ErrorKind = "http" | "network" | "shape" | "aborted";
+
+export class ModelError extends Error {
+  override name = "ModelError";
+  readonly kind: ErrorKind;
+  readonly status?: number;
+
+  constructor(kind: ErrorKind, message: string, status?: number) {
+    super(message);
+    this.kind = kind;
+    if (status !== undefined) this.status = status;
+  }
+}
+
+export async function chatComplete(request: Request, signal: AbortSignal): Promise<Reply> {
+  const body = JSON.stringify({
+    model: request.model,
+    messages: request.messages,
+    temperature: request.temperature,
+    max_tokens: request.maxTokens ?? 2048,
+  });
+  const key = process.env.WASTEWATCH_API_KEY?.trim();
+  const headers = {
+    "Content-Type": "application/json",
+    ...(key ? { Authorization: `Bearer ${key}` } : {}),
+  };
+
+  let response: Response | undefined;
+  let data: unknown;
+  try {
+    response = await fetch(`${request.baseUrl.replace(/\/+$/, "")}/chat/completions`, {
+      method: "POST",
+      headers,
+      body,
+      signal,
+      redirect: "manual",
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new ModelError("http", `Model endpoint returned HTTP ${response.status}`, response.status);
+    }
+    data = await response.json();
+  } catch (error) {
+    if (error instanceof ModelError) throw error;
+    if (signal.aborted || (error instanceof Error && error.name === "AbortError")) {
+      throw new ModelError("aborted", "Model request was aborted", response?.status);
+    }
+    if (response && error instanceof SyntaxError) {
+      throw new ModelError("shape", "Model response is not JSON", response.status);
+    }
+    throw new ModelError("network", "Model request failed", response?.status);
+  }
+
+  const parsed = Completion.safeParse(data);
+  if (!parsed.success) {
+    throw new ModelError("shape", "Model response has an invalid completion shape", response.status);
+  }
+  const {
+    model,
+    choices: [choice],
+    usage,
+  } = parsed.data;
+  return {
+    text: choice.message.content,
+    model,
+    finishReason: choice.finish_reason,
+    usage: usage ? { input: usage.prompt_tokens, output: usage.completion_tokens } : null,
+  };
+}

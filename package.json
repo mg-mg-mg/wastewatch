@@ -2,9 +2,9 @@
   "name": "wastewatch",
   "version": "0.1.0",
   "private": true,
-  "type": "module",
   "description": "An AI agent that audits its own Sentry Agent Tracing spans and stops wasting tokens.",
   "license": "MIT",
+  "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
     "lint": "oxlint --type-aware src",

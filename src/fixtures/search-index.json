@@ -1,0 +1,126 @@
+{
+  "id": "search-index",
+  "prompt": "Incident 6102: search results are stale for about 20% of queries since 22:10 UTC. Triage it: find which stage is lagging, the cause, and one action for the on-call. Use the tools, then answer.",
+  "services": [
+    "search",
+    "indexer",
+    "storage"
+  ],
+  "logs": [
+    {
+      "timestamp": "2026-12-14T22:08:40Z",
+      "service": "indexer",
+      "line": "reindex job 771 started mode=full documents=4812000"
+    },
+    {
+      "timestamp": "2026-12-14T22:09:05Z",
+      "service": "storage",
+      "line": "nvme0 write_await=2ms util=12% "
+    },
+    {
+      "timestamp": "2026-12-14T22:10:12Z",
+      "service": "storage",
+      "line": "nvme0 write_await=88ms util=99% io_queued=214"
+    },
+    {
+      "timestamp": "2026-12-14T22:10:20Z",
+      "service": "indexer",
+      "line": "segment flush waited 7400ms behind storage"
+    },
+    {
+      "timestamp": "2026-12-14T22:11:02Z",
+      "service": "search",
+      "line": "query freshness=stale age=41s shard=idx-07"
+    },
+    {
+      "timestamp": "2026-12-14T22:11:40Z",
+      "service": "indexer",
+      "line": "lag_seconds=38 backlog_docs=940000 throughput=1800/s (expected 9000/s)"
+    },
+    {
+      "timestamp": "2026-12-14T22:12:10Z",
+      "service": "storage",
+      "line": "top writer=reindex-771 bytes_written=41GB in 4m"
+    },
+    {
+      "timestamp": "2026-12-14T22:12:35Z",
+      "service": "search",
+      "line": "stale_results ratio=0.21 p95_search=64ms"
+    },
+    {
+      "timestamp": "2026-12-14T22:13:00Z",
+      "service": "indexer",
+      "line": "reindex job 771 config throttle=off merge_concurrency=8"
+    },
+    {
+      "timestamp": "2026-12-14T22:13:30Z",
+      "service": "storage",
+      "line": "nvme0 throttle engaged: token_bucket=400MB/s for writer reindex-771"
+    },
+    {
+      "timestamp": "2026-12-14T22:14:05Z",
+      "service": "indexer",
+      "line": "reindex job 771 paused by storage throttle, lag_seconds=52"
+    },
+    {
+      "timestamp": "2026-12-14T22:14:40Z",
+      "service": "storage",
+      "line": "nvme0 write_await=4ms util=21% io_queued=6"
+    },
+    {
+      "timestamp": "2026-12-14T22:15:10Z",
+      "service": "indexer",
+      "line": "throughput=8800/s lag_seconds=9 backlog_docs=12000"
+    },
+    {
+      "timestamp": "2026-12-14T22:16:00Z",
+      "service": "search",
+      "line": "stale_results ratio=0.01 p95_search=58ms"
+    },
+    {
+      "timestamp": "2026-12-14T22:16:30Z",
+      "service": "indexer",
+      "line": "reindex job 771 resumed mode=incremental"
+    }
+  ],
+  "health": {
+    "search": {
+      "status": "degraded",
+      "detail": "21% stale results between 22:11 and 22:15, p95 latency unaffected"
+    },
+    "indexer": {
+      "status": "degraded",
+      "detail": "reindex job 771 full mode pushed lag to 52s"
+    },
+    "storage": {
+      "status": "degraded",
+      "detail": "nvme write_await 88ms and 99% utilisation from a 41GB burst"
+    }
+  },
+  "runbooks": {
+    "search": "Search on-call card.\n1. Stale results with normal latency are an indexing problem, not a search problem.\n2. Read the freshness ratio per shard before restarting anything.\n3. Restarting search nodes does not rebuild a lagging shard and loses warm caches.\n",
+    "indexer": "Indexer on-call runbook\n\nScope: indexer fleet, segment flush, reindex jobs, storage throttle interaction.\n\n1. Separate lag from error. lag_seconds rising with throughput near the expected rate is backfill, not failure. lag_seconds rising with throughput far below expectation is a blocked writer.\n2. A full reindex without throttle is the single most common cause of storage saturation in this fleet. Check the job mode and throttle flag before blaming storage hardware.\n3. Read storage metrics alongside indexer metrics: write_await above 50ms with util above 90% and a queue depth in the hundreds means the device is the bottleneck; write_await near 2ms with low util means the indexer is slow on its own.\n4. Segment flush waiting behind storage is the causal link that explains stale search results: the shard cannot publish a new segment until the flush completes.\n5. Do not add indexer replicas to fix a storage bottleneck. Replicas increase the write rate and deepen the queue.\n6. Mitigation order: (a) let the storage throttle engage or lower the writer token bucket; (b) switch the reindex job from full to incremental; (c) reduce merge concurrency from 8 to 2; (d) if lag is still above a minute, pause the job and resume inside the maintenance window.\n7. Never disable the storage throttle to make the job finish faster: the device then spends its queue on reordering and the whole fleet, including live indexing, slows down.\n8. Verification: write_await under 10ms, util under 40%, lag_seconds under 15, stale ratio under 0.02.\n9. Follow-up: add a guard that refuses to start a full reindex without a token bucket, alert on write_await over 20ms for one minute, and record the job mode in the deploy log.\n\nNotes from the last three incidents:\n- In two of them the reindex job was started by a scheduled task nobody watched.\n- Stale ratio is the user-visible metric; lag_seconds is the leading indicator that moves first.\n- A storage throttle that engages is doing its job; treat it as a signal, not a fault.\n\n\nReading the three metrics together\n\n- throughput: documents merged per second. Expected 9000/s on a healthy fleet. Below 3000/s with a full queue means the merge path is blocked.\n- lag_seconds: distance between the newest document in storage and the newest document searchable. It is the leading indicator; it moves about a minute before stale results appear.\n- stale ratio: fraction of queries that hit a shard more than thirty seconds behind. It is the user-visible metric and the one to quote to stakeholders.\n\nWhen all three move together the cause is upstream of search. When lag moves and stale ratio does not, the affected shard is not serving traffic yet and the incident is smaller than it looks.\n\nJob lifecycle notes\n\nA full reindex reads every document, so its write volume is roughly the corpus size; a 41GB burst in four minutes is normal for that mode and is not data loss. Incremental jobs read only recent changes and are the correct default.\n\nMerging is the expensive half of indexing. Merge concurrency eight on a saturated device spends the queue on reordering and inflates write_await for live traffic as well. Two is the safe value during an incident.\n\nAfter the incident, confirm that the scheduled task that started the job is updated. A job started by a task nobody watches is the reason two of the last three incidents ran unthrottled until storage protected itself.\n",
+    "storage": "Storage on-call card.\n1. write_await and util together identify device saturation.\n2. Name the top writer before touching the device.\n3. A token bucket is protective; do not remove it mid-incident.\n"
+  },
+  "faults": {
+    "rateLimit": null,
+    "malformed": {
+      "tool": "search_logs",
+      "args": {
+        "service": "indexer",
+        "query": "lag"
+      },
+      "replaceArgs": {
+        "service": "indexer",
+        "query": "   "
+      }
+    }
+  },
+  "expected": {
+    "mustInclude": [
+      "reindex job 771",
+      "write_await",
+      "stale"
+    ]
+  }
+}

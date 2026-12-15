@@ -1,0 +1,41 @@
+{
+  "id": "checkout-429",
+  "prompt": "Incident 5310: checkout success rate dropped to 62% at 09:41 UTC and the order queue keeps growing. Triage it: identify the upstream limit, why checkout amplified it, and one action for the on-call. Use the tools, then answer.",
+  "services": ["checkout", "payment", "queue"],
+  "logs": [
+    { "timestamp": "2026-12-15T09:40:02Z", "service": "checkout", "line": "POST /pay 200 provider=payco latency=180ms" },
+    { "timestamp": "2026-12-15T09:41:10Z", "service": "payment", "line": "provider=payco http=429 body=rate_limited retry-after=2 scope=merchant" },
+    { "timestamp": "2026-12-15T09:41:10Z", "service": "checkout", "line": "charge attempt=1 order=8841 status=429 retry_in=0ms" },
+    { "timestamp": "2026-12-15T09:41:10Z", "service": "checkout", "line": "charge attempt=2 order=8841 status=429 retry_in=0ms" },
+    { "timestamp": "2026-12-15T09:41:11Z", "service": "checkout", "line": "charge attempt=3 order=8841 status=429 retry_in=0ms" },
+    { "timestamp": "2026-12-15T09:41:11Z", "service": "checkout", "line": "charge attempt=4 order=8841 status=429 retry_in=0ms" },
+    { "timestamp": "2026-12-15T09:41:11Z", "service": "payment", "line": "provider=payco http=429 body=rate_limited retry-after=2 scope=merchant" },
+    { "timestamp": "2026-12-15T09:41:12Z", "service": "checkout", "line": "POST /pay 503 order=8841 error=upstream_rate_limited attempts=5" },
+    { "timestamp": "2026-12-15T09:41:12Z", "service": "queue", "line": "orders.pending depth=842 consumers=4 lag=11s" },
+    { "timestamp": "2026-12-15T09:41:35Z", "service": "queue", "line": "orders.pending depth=4211 consumers=4 lag=52s" },
+    { "timestamp": "2026-12-15T09:41:52Z", "service": "payment", "line": "merchant_rate_limit exceeded: limit=40/s observed=112/s" },
+    { "timestamp": "2026-12-15T09:42:03Z", "service": "queue", "line": "duplicate detection: 219 retried payments matched idempotency_key, 0 double charges" },
+    { "timestamp": "2026-12-15T09:42:10Z", "service": "checkout", "line": "feature_flags retry_backoff=off retry_budget=5" },
+    { "timestamp": "2026-12-15T09:42:20Z", "service": "checkout", "line": "feature_flags retry_backoff=on retry_budget=2" },
+    { "timestamp": "2026-12-15T09:42:41Z", "service": "payment", "line": "merchant_rate_limit observed=38/s within limit" },
+    { "timestamp": "2026-12-15T09:43:05Z", "service": "queue", "line": "orders.pending depth=980 consumers=4 lag=12s" },
+    { "timestamp": "2026-12-15T09:43:30Z", "service": "checkout", "line": "success_rate=0.97 strategy=respect_retry_after" }
+  ],
+  "health": {
+    "checkout": { "status": "degraded", "detail": "success rate 62% at 09:41, retry_backoff flag was off, recovered at 09:43" },
+    "payment": { "status": "degraded", "detail": "merchant rate limit exceeded, provider asked for retry-after=2" },
+    "queue": { "status": "degraded", "detail": "orders.pending backlog peaked at 4211 with 52s lag" }
+  },
+  "runbooks": {
+    "checkout": "Checkout on-call card.\n1. Read the /pay error breakdown before touching the queue.\n2. A 429 from the provider is a limit, not an outage: honour retry-after and cut the retry budget.\n3. Growing queue depth with fast consumers means producers are retrying, not that consumers are slow.\n4. Flip retry_backoff to on and retry_budget to 2 before scaling anything.\n",
+    "payment": "Payment provider on-call runbook\n\nScope: payco merchant integration, 40 requests per second per merchant.\n\n1. A 429 with body rate_limited is the provider enforcing its own limit. It is not a payment failure; the order did not charge.\n2. The provider returns retry-after in seconds. Retrying sooner than that value adds to the limit and lengthens the recovery.\n3. Distinguish merchant-wide limiting from per-card limiting using the scope field: scope=merchant means the whole integration is over its rate, scope=card means one card is being retried.\n4. Measure the offered load. A healthy integration offers under 40/s. If the observed rate is two to three times the limit, a client is retrying without backoff.\n5. Idempotency: every charge must carry the order-level idempotency_key. During a 429 storm, duplicate submissions with the same key are deduplicated by the provider and by the order queue; a retry without a key is the only way to double charge a customer.\n6. Mitigation order: (a) enable retry backoff in the calling service; (b) reduce the retry budget to two attempts; (c) if the queue is still growing, drain the pending topic with a rate cap rather than a burst; (d) only then contact the provider.\n7. Never ask the provider to raise the merchant limit during an incident: the limit exists to protect settlement risk, and the request takes hours to approve.\n8. Verification: observed rate below the limit for two minutes, queue lag below 15s, success rate above 95%.\n9. Follow-up: add an alert for observed rate over 90% of the limit, add a canary that fails when retry_in is 0 for a 429 response, and record the retry budget in the service config so it is reviewable.\n\nRate budget arithmetic\n\nThe merchant limit is a token bucket at 40 requests per second with no burst allowance beyond one second. Checkout normally issues one charge per order, about 22 per second at peak, so the integration sits at roughly half its budget.\n\nWhen a 429 arrives, the correct reaction is to spend fewer requests, not more. Five immediate retries multiply the offered load by five, which takes 22/s to 110/s and guarantees that every later order is also limited. Two retries with a two second pause keep the offered load under the bucket and let the provider drain.\n\nRecord the numbers you measured before and after the mitigation: offered rate, 429 count per minute, orders queued, and the oldest order age. Without those four numbers the next on-call cannot tell whether the fix worked or the traffic simply dropped.\n\nWhat to include in the incident ticket\n\n- The first timestamp of a 429 and the scope field of that response.\n- The retry configuration that was live at the time, by feature flag name and value.\n- Whether any retry omitted the idempotency_key. If one did, escalate to the payments lead the same day.\n- The queue depth curve, with the peak and the time it returned under one thousand.\n- The exact provider response headers observed after the fix.\n\nContacts: payments lead for anything touching idempotency; provider support for a 429 that persists after backoff is enabled and the offered rate is under the limit; the finance team for any order that charged twice.\n",
+    "queue": "Queue on-call card.\n1. Depth and lag move together in a producer-side incident; check the producer first.\n2. Duplicate detection matching idempotency_key means retries were safe.\n3. Do not increase consumer count to drain a retry storm; it only asks the provider for more requests.\n4. A queue that drains itself in four minutes after a flag change is evidence that the flag was the cause.\n"
+  },
+  "faults": {
+    "rateLimit": { "tool": "search_logs", "args": { "service": "payment", "query": "429" }, "calls": 3 },
+    "malformed": { "tool": "service_health", "args": { "service": "checkout" }, "replaceArgs": { "service": "checkout", "verbose": true } }
+  },
+  "expected": {
+    "mustInclude": ["retry-after=2", "retry_backoff", "4211"]
+  }
+}
