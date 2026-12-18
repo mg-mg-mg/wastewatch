@@ -11,6 +11,77 @@ function stubFetch(implementation: (...args: Parameters<typeof fetch>) => Promis
   return Object.assign(implementation, { preconnect: () => undefined });
 }
 
+test("a fully metered legacy pair keeps usage but cannot supply cost comparisons or resume", async () => {
+  const cwd = process.cwd();
+  const directory = await mkdtemp(join(tmpdir(), "wastewatch-legacy-"));
+  const fetch = spyOn(globalThis, "fetch");
+  const previousPrice = process.env.WASTEWATCH_ASSUME_PRICE;
+  try {
+    process.chdir(directory);
+    delete process.env.WASTEWATCH_ASSUME_PRICE;
+    fetch.mockImplementation(
+      stubFetch(async () =>
+        Response.json({
+          model: "test-model",
+          choices: [{ message: { content: '{"action":"final","answer":"done"}' }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 100, completion_tokens: 10 },
+        }),
+      ),
+    );
+    const results = await bench({
+      baseUrl: "https://example.invalid",
+      model: "test-model",
+      temperature: 0,
+      reps: 1,
+      fixtures: loadFixturesFor("checkout-429"),
+      log: () => undefined,
+    });
+    const [before, after] = results.runs;
+    if (!before || !after) throw new Error("pair required");
+    const saved = JSON.stringify({
+      ...results,
+      assumedPriceUsdPerMillion: undefined,
+      runs: [
+        { ...before, chatsWithPrice: 1, costUsd: 0.00026 },
+        { ...after, chatsWithPrice: 1, costUsd: 0.00013 },
+      ],
+    });
+    const file = Bun.file("bench/results.json");
+    await Bun.write(file, saved);
+    const legacy = ResultsSchema.parse(await file.json());
+    expect(legacy.assumedPriceUsdPerMillion).toBeUndefined();
+    expect(legacy.runs).toMatchObject([
+      { chats: 1, chatsWithUsage: 1, chatsWithPrice: 1, inputTokens: 100, outputTokens: 10, costUsd: 0.00026 },
+      { chats: 1, chatsWithUsage: 1, chatsWithPrice: 1, inputTokens: 100, outputTokens: 10, costUsd: 0.00013 },
+    ]);
+    expect(legacy.paired?.pairs).toBe(1);
+    for (const mode of ["v0-naive", "v1-hardened"] as const) {
+      const expected = { pricedRuns: 1, medianInputTokens: 100, medianOutputTokens: 10, medianCostUsd: null };
+      expect(legacy.summary[mode]).toMatchObject(expected);
+      expect(legacy.paired?.[mode]).toMatchObject(expected);
+    }
+    const html = await Bun.file(await buildDemo()).text();
+    expect(html).toContain("<span>Input tokens / run</span><b>unchanged</b>");
+    expect(html).toContain("<span>Cost / run</span><b>n/a</b>");
+    expect(html).toContain("<th>Cost / run (median)</th><td>n/a</td><td>n/a</td>");
+    for (const price of [undefined, "2"]) {
+      if (price !== undefined) process.env.WASTEWATCH_ASSUME_PRICE = price;
+      expect(await appendRun(before).catch((error: unknown) => error)).toHaveProperty(
+        "message",
+        expect.stringContaining("Delete bench/results.json and rerun"),
+      );
+      expect(await file.text()).toBe(saved);
+    }
+  } finally {
+    if (previousPrice === undefined) delete process.env.WASTEWATCH_ASSUME_PRICE;
+    else process.env.WASTEWATCH_ASSUME_PRICE = previousPrice;
+    fetch.mockRestore();
+    await Sentry.close(5000);
+    process.chdir(cwd);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("benchmark compares fully metered pairs and refuses to merge different configurations", async () => {
   const [fixture] = loadFixturesFor("checkout-429");
   if (fixture === undefined) throw new Error("fixture required");
@@ -76,14 +147,17 @@ test("benchmark compares fully metered pairs and refuses to merge different conf
     const before2 = await runOne(fixture, "v0-naive", 2, options);
     fetch.mockImplementationOnce(stub(() => success(60)));
     const after2 = await runOne(fixture, "v1-hardened", 2, options);
-    const { summary, paired } = summarize([
-      { ...before1, chatDurationsMs: Array<number>(20).fill(10), p95ChatMs: 10 },
-      { ...before2, chatDurationsMs: [90], p95ChatMs: 90 },
-      failed,
-      { ...unsent, inputTokens: 0, outputTokens: 0, wallMs: 0 },
-      { ...unmetered, costUsd: 0, wallMs: after2.wallMs, chatDurationsMs: after2.chatDurationsMs },
-      after2,
-    ]);
+    const { summary, paired } = summarize(
+      [
+        { ...before1, chatDurationsMs: Array<number>(20).fill(10), p95ChatMs: 10 },
+        { ...before2, chatDurationsMs: [90], p95ChatMs: 90 },
+        failed,
+        { ...unsent, inputTokens: 0, outputTokens: 0, wallMs: 0 },
+        { ...unmetered, costUsd: 0, wallMs: after2.wallMs, chatDurationsMs: after2.chatDurationsMs },
+        after2,
+      ],
+      null,
+    );
     expect(summary["v0-naive"]).toMatchObject({
       meteredRuns: 2,
       pricedRuns: 2,
@@ -119,7 +193,7 @@ test("benchmark compares fully metered pairs and refuses to merge different conf
         medianCostUsd: after2.costUsd,
       },
     });
-    expect(summarize([before2, { ...before2 }, after2]).paired?.pairs).toBe(1);
+    expect(summarize([before2, { ...before2 }, after2], null).paired?.pairs).toBe(1);
 
     await appendRun(before1);
     await appendRun({ ...unmetered, repetition: 1 });
@@ -127,6 +201,7 @@ test("benchmark compares fully metered pairs and refuses to merge different conf
     expect(unmatched.paired).toBeNull();
     const noPair = await Bun.file(await buildDemo()).text();
     expect(noPair).toContain("Comparison uses 0 fully metered pairs");
+    expect(noPair).not.toContain("first eligible pair");
     expect(noPair).toContain("<b>n/a</b><span>v0 → v1 median</span>");
 
     const alternateEndpoint = await runOne(fixture, "v0-naive", 3, {
@@ -167,13 +242,14 @@ test("benchmark compares fully metered pairs and refuses to merge different conf
         ],
       }),
     );
-    const legacy = ResultsSchema.parse(await Bun.file("bench/results.json").json());
-    // A file written before the assumption was recorded has unknown price provenance, so its
-    // paired dollars stay suppressed and a merge is refused rather than mixing two assumptions.
+    const raw = await Bun.file("bench/results.json").json();
+    const legacy = ResultsSchema.parse(raw);
     expect(legacy.assumedPriceUsdPerMillion).toBeUndefined();
     expect(legacy.paired?.["v0-naive"].medianCostUsd ?? null).toBeNull();
     expect(legacy.summary["v0-naive"]).toMatchObject({ evidenceRuns: 1, meteredRuns: 0, medianInputTokens: null });
     expect(legacy.runs[0]?.chatsWithPrice).toBe(1);
+    // Exercise redaction on a mergeable file with explicit price provenance.
+    await Bun.write("bench/results.json", JSON.stringify({ ...raw, assumedPriceUsdPerMillion: null }));
     for (const run of [before1, unsent, before2, after2]) await appendRun(run);
     const persisted = await Bun.file("bench/results.json").text();
     const html = await Bun.file(await buildDemo()).text();
@@ -182,6 +258,10 @@ test("benchmark compares fully metered pairs and refuses to merge different conf
       expect(html).not.toContain(secret);
     }
     expect(persisted).toContain('"failure": "Run failed"');
+    expect(html).toContain("WasteWatch estimates repeated input from local spans");
+    expect(html).toContain("Failed tool spans");
+    expect(html).toContain("Completed runs with successful SDK flush");
+    expect(html).toContain("These traces and audits use the first eligible pair.");
     expect(html).toContain("1 fixture × 2 modes × 3 repetitions");
     expect(html).toContain("5 recorded runs");
     expect(html).toContain("Comparison uses 1 fully metered pair");
@@ -195,17 +275,24 @@ test("benchmark compares fully metered pairs and refuses to merge different conf
     await appendRun({ ...before2, inputTokens: 1_000 });
     for (const [inputTokens, delta] of [
       [1_100, "10% more"],
+      [1_010, "1% more"],
       [1_001, "less than 1% more"],
       // A change the rounded percentage would show as 1% is still below 1%.
       [1_005, "less than 1% more"],
+      [1_009, "less than 1% more"],
       [1_000, "unchanged"],
       [999, "less than 1% less"],
+      [995, "less than 1% less"],
       [991, "less than 1% less"],
+      [990, "1% less"],
       [900, "10% less"],
     ] as const) {
       await appendRun({ ...after2, inputTokens });
       expect(await Bun.file(await buildDemo()).text()).toContain(`<span>Input tokens / run</span><b>${delta}</b>`);
     }
+
+    await appendRun({ ...before2, inputTokens: 0 });
+    expect(await Bun.file(await buildDemo()).text()).toContain("<span>Input tokens / run</span><b>n/a</b>");
 
     await appendRun({ ...after2, repetition: 1, costUsd: null, chatsWithPrice: 0 });
     const staggeredPrices = await appendRun({ ...before2, chats: 2, chatsWithUsage: 2, chatsWithPrice: 1 });

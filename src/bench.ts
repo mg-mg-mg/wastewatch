@@ -258,15 +258,15 @@ export async function appendRun(input: RunRecord): Promise<Results> {
   const file = Bun.file(path);
   if (await file.exists()) {
     const previous = ResultsSchema.parse(await file.json());
+    if (previous.assumedPriceUsdPerMillion === undefined) {
+      throw new Error("Benchmark has no recorded price assumption. Delete bench/results.json and rerun the benchmark.");
+    }
     if (
       previous.model !== record.model ||
       previous.endpoint !== record.endpoint ||
       previous.endpointFingerprint !== fingerprint ||
       previous.temperature !== record.temperature ||
-      // A file written before the assumption was recorded has no provenance to compare; the
-      // merge adopts the current value. A recorded, different assumption is refused.
-      (previous.assumedPriceUsdPerMillion !== undefined &&
-        previous.assumedPriceUsdPerMillion !== assumedPriceUsdPerMillion)
+      previous.assumedPriceUsdPerMillion !== assumedPriceUsdPerMillion
     ) {
       throw new Error(
         "Benchmark configuration differs in model, endpoint, temperature, or assumed price. Delete bench/results.json to use a new configuration.",
@@ -316,7 +316,7 @@ export function meteredPairs(runs: readonly RunRecord[]): [RunRecord, RunRecord]
   return pairs;
 }
 
-export function summarize(runs: readonly RunRecord[], assumedPriceUsdPerMillion: number | null = null) {
+export function summarize(runs: readonly RunRecord[], assumedPriceUsdPerMillion?: number | null) {
   const pairs = meteredPairs(runs);
   const build = (modeRuns: readonly RunRecord[]): ModeSummary => {
     const group = modeRuns.filter((run) => run.completed && run.sent);
@@ -333,7 +333,7 @@ export function summarize(runs: readonly RunRecord[], assumedPriceUsdPerMillion:
       pairedRuns: pairs.length,
       medianInputTokens: median(metered.map((run) => run.inputTokens)),
       medianOutputTokens: median(metered.map((run) => run.outputTokens)),
-      medianCostUsd: median(prices),
+      medianCostUsd: assumedPriceUsdPerMillion === undefined ? null : median(prices),
       medianWallMs: median(group.map((run) => run.wallMs)),
       p95ChatMs: percentile(
         group.flatMap((run) => run.chatDurationsMs),

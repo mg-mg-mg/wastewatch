@@ -116,11 +116,11 @@ export async function buildDemo(): Promise<string> {
     ["Input tokens / run (median)", num(beforeInput), num(afterInput), inputDelta],
     ["Cost / run (median)", usd(beforeCost), usd(afterCost), costDelta],
     ["Wall time / run (median)", ms(v0?.medianWallMs ?? null), ms(v1?.medianWallMs ?? null), ""],
-    ["Completed runs with flushed traces", String(allV0.evidenceRuns), String(allV1.evidenceRuns), ""],
+    ["Completed runs with successful SDK flush", String(allV0.evidenceRuns), String(allV1.evidenceRuns), ""],
     ["Fully metered runs", String(allV0.meteredRuns), String(allV1.meteredRuns), ""],
     ["Fully priced runs", String(allV0.pricedRuns), String(allV1.pricedRuns), ""],
     ["Incomplete runs", String(allV0.failedRuns), String(allV1.failedRuns), ""],
-    ["Failed tool calls", num(v0?.totalFailedTools ?? null), num(v1?.totalFailedTools ?? null), ""],
+    ["Failed tool spans", num(v0?.totalFailedTools ?? null), num(v1?.totalFailedTools ?? null), ""],
     ["Cache hits", num(v0?.totalCacheHits ?? null), num(v1?.totalCacheHits ?? null), ""],
     ["Answer facts matched (median)", num(v0?.medianMatched ?? null), num(v1?.medianMatched ?? null), ""],
   ]
@@ -136,6 +136,7 @@ export async function buildDemo(): Promise<string> {
     const [naiveItems, hardenedItems] = await Promise.all([readLedger(naive.runId), readLedger(hardened.runId)]);
     examples = `
 <h2>Example traces for ${escapeHtml(naive.fixtureId)}, repetition ${naive.repetition}</h2>
+<p>These traces and audits use the first eligible pair.</p>
 <div class="cols">
 ${waterfall(naiveItems, `v0 span waterfall (${naive.runId})`)}
 ${findingsBlock(audit(naiveItems).text)}
@@ -151,7 +152,7 @@ ${findingsBlock(audit(hardenedItems).text)}
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>WasteWatch — the agent audits its own traces</title>
+<title>WasteWatch — synthetic triage benchmark</title>
 <style>
 :root{--bg:#0f1117;--panel:#171a23;--ink:#e8eaf0;--dim:#9aa3b2;--chat:#4f8cff;--tool:#37c08b;--agent:#8b5cf6;--fail:#ef4444}
 *{box-sizing:border-box}
@@ -186,18 +187,18 @@ code{background:#0b0d13;border:1px solid #232734;border-radius:5px;padding:1px 5
 </head>
 <body>
 <main>
-<h1>The agent doesn't just send traces to Sentry — it reads them back and stops wasting tokens.</h1>
-<p class="lede">WasteWatch triages a log incident with four tools and audits the span envelopes recorded by the SDK transport. The benchmark grid covers ${fixtureCount} ${fixtureCount === 1 ? "fixture" : "fixtures"} × 2 modes × ${results.reps} ${results.reps === 1 ? "repetition" : "repetitions"}. The report includes ${results.runs.length} recorded runs.</p>
+<h1>WasteWatch estimates repeated input from local spans</h1>
+<p class="lede">The agent attempts synthetic incident triage with four local tools. Two fixed policies use the same fixtures, requested model and starting prompt. Later history and returned models can differ. The benchmark grid covers ${fixtureCount} ${fixtureCount === 1 ? "fixture" : "fixtures"} × 2 modes × ${results.reps} ${results.reps === 1 ? "repetition" : "repetitions"}. The report includes ${results.runs.length} recorded runs.</p>
 
 <div class="hero">
   <div><span>Input tokens / run</span><b>${inputDelta}</b><span>v0 → v1 median</span></div>
   <div><span>Cost / run</span><b>${costDelta}</b><span>v0 → v1 median</span></div>
   <div><span>Wall time / run</span><b>${ms(v1?.medianWallMs ?? null)}</b><span>v1 median (${escapeHtml(ms(v0?.medianWallMs ?? null))} in v0)</span></div>
-  <div><span>Failed tool calls</span><b>${num(v1?.totalFailedTools ?? null)}</b><span>v1 total (${num(v0?.totalFailedTools ?? null)} in v0)</span></div>
+  <div><span>Failed tool spans</span><b>${num(v1?.totalFailedTools ?? null)}</b><span>v1 total (${num(v0?.totalFailedTools ?? null)} in v0)</span></div>
 </div>
 
 <h2>What the traces showed</h2>
-<p>Comparison uses ${pairs} fully metered ${pairs === 1 ? "pair" : "pairs"} with completed runs and flushed traces.</p>
+<p>Comparison uses ${pairs} fully metered ${pairs === 1 ? "pair" : "pairs"} with completed runs and successful SDK flushes. The cards use all eligible pairs. Run counts in the table cover all recorded runs.</p>
 <table>
 <tr><th>Metric</th><th>v0 naive</th><th>v1 hardened</th><th></th></tr>
 ${cards}
@@ -206,9 +207,9 @@ ${cards}
 ${examples}
 
 <footer>
-<p>Model <code>${escapeHtml(results.model)}</code> via <code>${escapeHtml(results.endpoint)}</code>, temperature ${escapeHtml(String(results.temperature))}, generated ${escapeHtml(results.generatedAt)}.</p>
-<p>Token waste is estimated from characters / 4. Token totals sum reported <code>gen_ai.usage.*</code> counts, and costs use <code>gen_ai.cost.total_tokens</code>. Run wall time comes from a local timer.</p>
-<p>Reproduce: <code>bun install &amp;&amp; SENTRY_DSN=&lt;your dsn&gt; bun run bench</code>. Then <code>bun run demo</code> rebuilds this page from your own runs.</p>
+<p>Requested model <code>${escapeHtml(results.model)}</code> via <code>${escapeHtml(results.endpoint)}</code>, temperature ${escapeHtml(String(results.temperature))}, generated ${escapeHtml(results.generatedAt)}.</p>
+<p>Repeated input is estimated by dividing result length in characters by four and rounding up. Token totals sum reported <code>gen_ai.usage.*</code> counts, and costs use <code>gen_ai.cost.total_tokens</code>. A change from zero input to nonzero has no percentage. Paired cost requires full pricing and an explicit null price assumption. Run wall time comes from a local timer.</p>
+<p>Configure the endpoint, model and credentials as described in the README. Run <code>bun install</code>, <code>bun run bench</code> and <code>bun run demo</code> to build a report from your own runs.</p>
 </footer>
 </main>
 </body>

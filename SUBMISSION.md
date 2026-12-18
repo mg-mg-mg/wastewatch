@@ -6,126 +6,149 @@ tags: devchallenge, sentrychallenge
 
 _This is a submission for the [Sentry Agent Tracing Challenge](https://dev.to/challenges/sentry-2026-12-02)_
 
-> **DRAFT — not published.** `⟦...⟧` marks a value that comes from a real benchmark run and is still
-> empty. Fill it from `bench/results.json` (and the run ids it lists) after
-> `bun run bench --reps ⟦REPS⟧` against a keyed endpoint. Nothing else in this post is a
-> placeholder, and no number here is invented: every claim without a `⟦...⟧` is reproducible with
-> `bun test`, `bun run run …` or `bun run audit …`.
+> **Unpublished draft.** Fill `⟦REPS⟧`, `⟦PERF⟧` and the paired run IDs from a reviewed hosted
+> benchmark in `bench/results.json`. Check findings against the corresponding local ledgers.
+> Supply the demo, repository and remote trace links separately, along with fresh Sentry captures.
+> The external observations below come from earlier experiments.
 
 ## What I Built
 
-WasteWatch is an on-call triage agent. You give it an incident ("checkout success rate dropped to 62%
-at 09:41 UTC"), and it works out the failing dependency, the trigger and the next action using four
-tools: search logs, read service health, read the runbook, post to the incident timeline.
+WasteWatch attempts on-call triage for synthetic incidents. In the checkout fixture, success drops
+to 62% at 09:41 UTC. The model can search logs, check service health, read a runbook and post a
+timeline note. All four tools operate locally. The benchmark checks the answer for normalized
+substrings from the fixture, so even a completed run needs human review for accuracy.
 
-The part that makes it a submission rather than a demo: **the agent audits its own traces.** After a
-run, WasteWatch re-reads the ledger of span items its instrumentation produced and turns the waste it
-finds — duplicate tool calls, retry storms, one oversized tool result resent on every turn, a call
-that keeps failing — into findings with the span ids that prove them. Those findings are what drove
-v0 → v1 in this repo. v0 is the agent as I first wrote it; v1 is the same agent after the audit.
-Same fixtures, the same requested model and the same starting prompt; the policy is chosen per run,
-so the returned model and the later history can differ.
+After the run, **WasteWatch estimates repeated input from local spans**. The SDK transport writes
+one reserialized envelope per ledger row. An envelope can contain many spans. The audit normalizes
+them, deduplicates by trace and span ID and links findings to the relevant spans.
 
-It runs on Bun 1.4.5 with `@sentry/bun` 11.27.0, instrumented manually, against any
-OpenAI-compatible chat endpoint.
+The benchmark compares two fixed policies on the same fixtures, requested model and starting
+prompt. Each run starts with v0 or v1 already selected. Later conversation history and the model
+returned by the endpoint can differ.
 
 ## Demo
 
-- Demo page (static HTML, no login, no server): ⟦DEMO_LINK⟧
-- Reproduce locally: `bun install && bun run bench && bun run demo` (the benchmark needs
-  `WASTEWATCH_BASE_URL` / `WASTEWATCH_API_KEY` pointing at an endpoint that accepts a 1.5 KB system
-  prompt and a 4.4 KB tool result)
+- Static demo page — ⟦DEMO_LINK⟧
+- Source code under the MIT license — ⟦REPO_LINK⟧
 
-## Code
+To reproduce locally, use Bun 1.4.5 with the pinned `@sentry/bun` 11.27.0. Set
+`WASTEWATCH_BASE_URL`, `WASTEWATCH_MODEL`, `WASTEWATCH_API_KEY` if required, and `SENTRY_DSN`
+for remote traces. The client appends `/chat/completions` and expects a non-streaming JSON
+response with a nonblank `model` and a `choices` array whose first entry has string
+`message.content` and nonblank `finish_reason`. The optional `usage` must be null or an object
+with nonnegative integer `prompt_tokens` and `completion_tokens`.
 
-⟦REPO_LINK⟧ — MIT.
+Allow for a roughly 1.5 KB system prompt plus the incident and growing history. The default
+endpoint limited anonymous requests in an earlier external trial. Developer plan access to
+Agent Tracing was also an external observation. Check current limits and plan access.
+Back up existing results before running `bun install`,
+`bun run bench --reps ⟦REPS⟧` and `bun run demo`. The benchmark replaces the results file.
+For incremental runs, `cell` checks the requested model, endpoint, temperature and assumed rate
+before merging. Older files missing the assumption retain usage but cannot be merged and have
+no cost medians.
 
 ## How I Traced My Agent with Sentry
 
-Manual instrumentation was forced, and that turned out to be the useful part.
+In a prior external experiment on Bun 1.4.5, OpenAI client auto-instrumentation showed only an
+`http.client` span. The SDK warning about missing diagnostics-channel injection establishes only
+that injection was missing. I used [manual instrumentation](https://docs.sentry.io/platforms/javascript/guides/node/agent-tracing/manual-instrumentation/)
+here. A separate external spike showed spans and conversation replay. To verify receipt for a
+benchmark run, match its local trace and span IDs in Sentry. Even a local-only run can flush
+successfully.
 
-The Sentry SDK auto-instruments the popular AI libraries, but not on this runtime: on Bun 1.4.5 the
-diagnostics channel the OpenAI client would inject through is not available, so auto-instrumentation
-produced only an `http.client` span and the AI Agents dashboard stayed empty. So I instrumented to
-Sentry's [documented manual contract](https://docs.sentry.io/platforms/javascript/guides/node/agent-tracing/manual-instrumentation/)
-and confirmed the spans land in my project (`mg-agent-lab` / `wastewatch`) — including the
-Conversations replay, where the spike conversation opens with its input and output messages.
+The three manual AI span types share `gen_ai.operation.name`, `gen_ai.conversation.id` (the run ID),
+`wastewatch.run_id` and `wastewatch.mode`. Chat and tool spans include `wastewatch.turn` and
+`wastewatch.attempt`.
 
-Every run produces an `invoke_agent` span and at least one chat span; a run that calls a tool also
-produces `execute_tool` spans:
+- `invoke_agent wastewatch` (`gen_ai.invoke_agent`) wraps the loop and records the incident in
+  `gen_ai.input.messages`. Only a returned outcome adds `gen_ai.output.messages`, `wastewatch.turns`
+  and `wastewatch.stop_reason`. That output may be a partial answer.
+- `chat <model>` (`gen_ai.chat`) covers one model attempt, including pacing, which can abort
+  before fetch. Attempt 1 and any retries (2 and possibly 3) have separate spans on the same turn.
+  Each starts with `gen_ai.request.model`, `gen_ai.provider.name`, `gen_ai.system_instructions`,
+  `gen_ai.input.messages` and `gen_ai.tool.definitions`. A reply adds `gen_ai.response.model`,
+  `gen_ai.output.messages` and `gen_ai.response.finish_reasons`. Only reported counts populate
+  `gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens`.
+- `execute_tool <tool>` (`gen_ai.execute_tool`) records `gen_ai.tool.name` and `gen_ai.tool.call.arguments`
+  for execution attempts, cache hits and local rejections. A returned result adds
+  `gen_ai.tool.call.result`. Thrown chat and tool attempts get error status and `error.type`
+  without a result.
 
-- `invoke_agent wastewatch` (`gen_ai.invoke_agent`) wraps the run and carries the incident as
-  `gen_ai.input.messages` and the final answer as `gen_ai.output.messages`.
-- `chat <model>` (`gen_ai.chat`) is one span **per HTTP attempt**, with `gen_ai.request.model`,
-  `gen_ai.response.model`, `gen_ai.provider.name`, `gen_ai.system_instructions`,
-  `gen_ai.input.messages`, `gen_ai.tool.definitions`, `gen_ai.output.messages`,
-  `gen_ai.response.finish_reasons`, and `gen_ai.usage.input_tokens` / `gen_ai.usage.output_tokens`
-  when the endpoint reports them. A provider retry is its own span with `wastewatch.attempt=2`, so the
-  waterfall never hides two HTTP calls inside one span.
-- `execute_tool <tool>` (`gen_ai.execute_tool`) is one span per tool execution with
-  `gen_ai.tool.call.arguments` and `gen_ai.tool.call.result`, plus `error.type` and span status 2 on
-  failure — that is what fills the Tool Errors widget.
-
-Every span carries `gen_ai.conversation.id` = the run id, so one incident replays as one conversation
-with its messages and tool calls attached, and `wastewatch.run_id` / `wastewatch.mode` so a v0 run and
-a v1 run of the same fixture can be compared side by side.
-Token usage is never estimated: `gen_ai.usage.*` is the provider's own `usage` object. Cost is
-calculated from a per-million-token table in the repo, so I label it calculated; when a price has to
-be assumed, the number is labelled an assumption instead of being passed off as measured.
+A chat with usage and a price gets `gen_ai.cost.total_tokens` in USD. The returned model's table
+price takes precedence. For an unknown model, `WASTEWATCH_ASSUME_PRICE` sets USD per million input
+tokens and output costs three times that rate. Only fallback-priced chat spans get
+`gen_ai.cost.assumed=true`. Plain `run` JSON sums available costs without that flag and returns
+`costUsd: null` if none were priced. The audit's calculated line includes recorded costs only
+for models in the table. The CLI converts repeated input to dollars only when returned models
+resolve to one common input rate at audit time. Without returned models it can use the configured
+fallback.
 
 ## What the Traces Showed
 
-**1. How it performs.** ⟦PERF — medians over ⟦REPS⟧ reps × 3 fixtures, from `bench/results.json`:
-wall time, input tokens, calculated cost, matched answer facts, v0 vs v1.⟧
+**1. How it performs.** ⟦PERF⟧
 
-**2. What went wrong in v0.** These are the four waste shapes the audit is built to find, and the
-ones the shipped fixtures exercise. Which of them a given run shows depends on the model's choices,
-so the post quotes the findings of the two run ids it links.
+Report scheduled and recorded runs for three fixtures × two policies × ⟦REPS⟧ repetitions,
+completion, flush, usage and price coverage, and the eligible pair count. Pair the same fixture
+and repetition when both runs reached a final answer, flushed successfully and reported usage on
+every recorded chat, with at least one chat each. The four demo cards use all eligible pairs
+for the percentage change in median input, dollar change in median cost, wall-time medians and
+failed tool span totals. Include matched-fact medians and review the answers. The first pair
+supplies the example traces and audits.
 
-- The same `execute_tool search_logs` call with identical arguments more than once in a run; the
-  result is sent to the model again on a later turn (finding: `duplicate_tool_call`, with both span
-  ids and only the verified re-sends charged).
-- `execute_tool fetch_runbook` returns a 3–4 KB runbook that stays in the conversation, so every
-  later `chat` span carries it again (finding: `context_bloat`, reported when the result is at least
-  40% of the following request and is re-sent after its first delivery).
-- The fixture answers a tool call with 429. v0 allows up to five immediate attempts with no delay;
-  the shipped fault injects three failures on that call, so v0 answers on the fourth attempt while
-  v1 gives up after two (finding: `retry_storm` — reported as attempts and wall time, not tokens,
-  because a failed attempt inside one batch never reaches the model).
-- An injected malformed argument makes the call fail validation. v0 repeats the same rejected call
-  as five identical rejection spans in one turn with no correction; v1 emits one rejection and adds a
-  correction instruction to the next request (finding: `failed_tool_loop`).
+With no pairs, comparisons show `n/a`. A change from zero median input to nonzero also gives
+`n/a` for the percentage. Paired cost needs full pricing in every pair and an explicit null price
+assumption. Any configured assumption suppresses it, including zero.
 
-Which of these appear in a real run depends on the model's own choices, so the post will quote the
-findings from the two run ids it links, not from this list.
-**3. How the audit shaped v1.** Each change below is traceable to a span:
+**2. What the audit looks for.** The post will cite two run IDs for the same fixture and repetition,
+v0 `⟦V0_RUN_ID⟧` (⟦V0_TRACE_LINK⟧) and v1 `⟦V1_RUN_ID⟧` (⟦V1_TRACE_LINK⟧). Quote only findings
+observed in those audits. These are the four patterns to check.
 
-| fix | what it changes | proof in the trace |
+- `duplicate_tool_call` links a repeated successful uncached read to the first one with the same
+  tool and arguments. A repeat with no verified delivery adds zero estimated tokens.
+- `context_bloat` counts deliveries after the first for a read result whose estimate is
+  **at least 40%** of the next responding chat's positive reported input. It skips repeats already
+  attributed to duplicate calls. Large fixture runbooks are roughly 3.2–4.4 KB. In the API fixture the first
+  matching `fetch_runbook(db)` call in a valid batch is rejected. A later successful read is needed.
+- `retry_storm` reports consecutive failed retries and elapsed milliseconds. For the first matching
+  v0 execution in the API and checkout 429 fixtures, attempts 1–3 fail and attempt 4 succeeds.
+  Only retries 2–3 form the storm. With one call per turn, v1 exhausts its first such call
+  after two attempts.
+- `failed_tool_loop` reports failures with the same tool and error in a trace and the number of
+  intervening chats. Local rejections can trigger it within one turn. Both this finding and a
+  retry storm add zero estimated tokens. A later chat can still receive a final error summary.
+
+The estimate divides result length in characters by four and rounds up. It counts the exact result
+in later chat inputs once per responding turn. Measured usage has its own coverage count. Repeated
+text alone cannot predict savings.
+
+**3. What changes in v1.** The prompt requests one call per turn in a single JSON object or a
+final answer. The parser also accepts fenced objects and batches. A validation failure blocks the
+whole batch before execution. Both policies request correction for ordinary argument errors.
+Runtime failures can leave other calls executed.
+
+| behaviour | policy comparison | evidence to inspect |
 | --- | --- | --- |
-| per-run result cache | an identical read is served locally and the model gets a short reference, not the payload again | `wastewatch.cache_hit=true`, `wastewatch.source_call_id` |
-| one repair instead of repeated rejections | a rejected call gets one explicit correction instruction | one rejection span, `wastewatch.repair_instruction=true`, and the next request carrying the instruction |
-| parallel independent reads | sibling tool spans overlap | wall time per turn |
-| 2 attempts, 500 ms apart, on a tool 429 | the rate-limit answer is not hammered | `wastewatch.attempt` = 1, 2 |
-| turn and input budget | the run cannot grow without bound | `wastewatch.stop_reason`, `wastewatch.budget_exceeded` |
+| read cache | v0 repeats the read. After a successful read, v1 can return a reference. The original stays in history in both modes. | `wastewatch.cache_hit`, `wastewatch.source_call_id` |
+| first matching malformed-argument injection | v0 emits five local spans for the same rejection, attempts 1–5. v1 records one rejection and appends a correction instruction. | `wastewatch.repair_instruction=true` and the instruction in chat input if another chat runs |
+| valid batches | v0 runs serially. v1 dispatches all calls together, including writes. | compare sibling start and end timestamps to establish overlap |
+| tool 429 | v0 allows up to five attempts per call without a configured delay. v1 allows up to two with a configured 500 ms wait. | `wastewatch.attempt`, `error.type` |
+| repeated failure | After each batch the guard checks for five failed logical calls in v0 or two in v1 with the same tool, arguments and error. | `wastewatch.failure_count` on the root when the guard stops the run |
+| budgets | v1 allows eight turns and stops when cumulative reported input exceeds 60,000 tokens. v0 has protocol stops and timeouts despite having neither budget. | `wastewatch.stop_reason`, `wastewatch.budget_exceeded` on returned budget stops |
 
-The detectors were also rewritten so they cannot manufacture savings: a tool result is charged only
-when a later `chat` span's input actually contains it, each token is attributed to one finding, and
-the report prints `input N tokens from M of K model calls` so a partial usage sample cannot pass as a
-total.
+The default 300,000 ms benchmark deadline covers agent work in either mode. Setup, SDK flush and
+file processing are outside it.
 
 ## Traces and Screenshots
 
-⟦SCREENSHOTS — attach, each captioned with its run id: (1) AI Agents overview for `wastewatch`,
-(2) Models tab with tokens and calculated cost, (3) Tools tab showing the failing `search_logs` calls,
-(4) a Conversations replay of one v0 run, (5) the trace waterfall filtered to AI spans.⟧
+⟦SCREENSHOTS⟧ — Capture the AI Agents overview, Models, Tools, v0 Conversations and the AI span
+waterfall where available. Caption each with the relevant run IDs and show matching remote IDs.
+Describe costs and tool errors only where the captures support them.
 
 ## Bonus
 
-- **Conversations.** One run is one conversation; the title comes from the incident text, so a
-  reviewer can open the failing run and read the tool calls in order.
-- **Broken tool calls.** The fixture injects one malformed argument. v0 produces five identical
-  rejection spans in one turn, v1 a single rejection plus a correction instruction; the Tool Errors
-  widget shows the difference without reading logs.
-- **Wasted tokens.** The audit prints the estimated wasted tokens beside the measured input, names
-  the span ids, and separates measured tokens, calculated cost and the estimate so the three can
-  never be read as each other.
+- **Conversations.** Check the captured title and replay before describing either. A fenced tool
+  call can execute while appearing as text in the serialized messages.
+- **Broken tool calls.** Compare the rejection attempts in the traces. Mention the Tool Errors
+  widget only if the captures show how it presents those failures.
+- **Repeated input.** Show the span IDs behind an observed finding alongside measured usage,
+  calculated cost coverage and the separate estimate.
