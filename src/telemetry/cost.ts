@@ -9,6 +9,9 @@ export const PRICES: Readonly<Partial<Record<string, Prices>>> = {
   "gpt-4.1-mini": { input: 0.4, output: 1.6 },
   // Standard rates in USD per million tokens, https://developers.openai.com/api/docs/models/gpt-4.1
   "gpt-4.1": { input: 2, output: 8 },
+  // Gemini Developer API paid-tier standard rates in USD per million tokens (Free tier is $0),
+  // https://aistudio.google.com/docs/models/gemini-3.1-flash-lite (checked 2026-12-20)
+  "gemini-3.1-flash-lite": { input: 0.25, output: 1.5 },
 };
 
 export function priceFor(model?: string): (Prices & { assumed: boolean }) | null {

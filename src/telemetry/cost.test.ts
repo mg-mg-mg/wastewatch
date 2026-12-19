@@ -3,6 +3,7 @@ import { costUsd, priceFor } from "./cost.ts";
 
 test("known models use the published per-million rate", () => {
   expect(priceFor("gpt-4o-mini")).toEqual({ input: 0.15, output: 0.6, assumed: false });
+  expect(priceFor("gemini-3.1-flash-lite")).toEqual({ input: 0.25, output: 1.5, assumed: false });
 });
 
 test("an unknown model uses the assumed input price and triple that price for output", () => {

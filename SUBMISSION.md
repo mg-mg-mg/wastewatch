@@ -6,10 +6,11 @@ tags: devchallenge, sentrychallenge
 
 _This is a submission for the [Sentry Agent Tracing Challenge](https://dev.to/challenges/sentry-2026-12-02)_
 
-> **Unpublished draft.** Fill `⟦REPS⟧`, `⟦PERF⟧` and the paired run IDs from a reviewed hosted
-> benchmark in `bench/results.json`. Check findings against the corresponding local ledgers.
-> Supply the demo, repository and remote trace links separately, along with fresh Sentry captures.
-> The external observations below come from earlier experiments.
+> **Unpublished draft — benchmark complete; publishing waits for approval.** The numbers below
+> come from the 18-run hosted benchmark in `bench/results.json` (requested model
+> `gemini-3.1-flash-lite` at the Google AI Studio OpenAI-compatible endpoint, temperature 0.2,
+> Sentry DSN configured). Run IDs and findings were checked against the local ledgers under
+> `runs/`. The public repository link and hosted demo link are still to be filled in.
 
 ## What I Built
 
@@ -42,7 +43,7 @@ Allow for a roughly 1.5 KB system prompt plus the incident and growing history. 
 endpoint limited anonymous requests in an earlier external trial. Developer plan access to
 Agent Tracing was also an external observation. Check current limits and plan access.
 Back up existing results before running `bun install`,
-`bun run bench --reps ⟦REPS⟧` and `bun run demo`. The benchmark replaces the results file.
+`bun run bench --reps 3` and `bun run demo`. The benchmark replaces the results file.
 For incremental runs, `cell` checks the requested model, endpoint, temperature and assumed rate
 before merging. Older files missing the assumption retain usage but cannot be merged and have
 no cost medians.
@@ -85,23 +86,42 @@ fallback.
 
 ## What the Traces Showed
 
-**1. How it performs.** ⟦PERF⟧
+**1. How it performs.** I ran the three-fixture × two-policy × 3-repetition matrix (18 cells)
+with `WASTEWATCH_MODEL=gemini-3.1-flash-lite` at
+`https://generativelanguage.googleapis.com/v1beta/openai`, temperature 0.2, and a Sentry
+Developer project DSN. All 18 recorded runs completed with a final answer and a successful SDK
+flush, and all 18 conversations appear in Sentry. Usage was reported on every recorded chat in
+8 of 9 v0 runs and in all 9 v1 runs; the one v0 run with a chat reply missing usage is excluded
+from the comparisons below. Every chat in the metered runs was also priced from the per-million
+table (`gemini-3.1-flash-lite`: $0.25/M input, $1.50/M output, paid-tier list price; the key
+itself was free-tier). No fallback price assumption was set (`assumedPriceUsdPerMillion: null`),
+so paired cost is computed. Eight eligible fixture/repetition pairs remain: `api-db-pool` r1–r3,
+`checkout-429` r1–r3 and `search-index` r2–r3.
 
-Report scheduled and recorded runs for three fixtures × two policies × ⟦REPS⟧ repetitions,
-completion, flush, usage and price coverage, and the eligible pair count. Pair the same fixture
-and repetition when both runs reached a final answer, flushed successfully and reported usage on
-every recorded chat, with at least one chat each. The four demo cards use all eligible pairs
-for the percentage change in median input, dollar change in median cost, wall-time medians and
-failed tool span totals. Include matched-fact medians and review the answers. The first pair
-supplies the example traces and audits.
+Across the 8 eligible pairs, the v0 → v1 changes are: median input tokens per run 4,521 → 2,578
+(43% less); median cost per run $0.00136 → $0.00082 ($0.00054 less); median wall time 27,660 ms
+→ 14,146 ms; total failed tool spans 24 → 9; total cache hits 0 → 0; median output tokens 144 →
+120; and the median number of matched fixture facts 1 → 1 (of 3). Per fixture, median input was
+4,521 → 2,578 for `api-db-pool`, 4,781 → 4,133 for `checkout-429`, and 1,617 → 1,617 for
+`search-index`.
 
-With no pairs, comparisons show `n/a`. A change from zero median input to nonzero also gives
-`n/a` for the percentage. Paired cost needs full pricing in every pair and an explicit null price
-assumption. Any configured assumption suppresses it, including zero.
+The substring score hides a difference in the answers. In all three `api-db-pool` runs the v0
+answer blamed the cache service and matched 0/3 facts, while in all three v1 runs it named the
+database connection pool, idle-in-transaction sessions and `acquire_timeout`, matching 1/3. The `checkout-429` answers from both policies matched 1/3 and the `search-index` answers matched 2/3
+in both. These are substring counts, not an accuracy judgement.
 
-**2. What the audit looks for.** The post will cite two run IDs for the same fixture and repetition,
-v0 `⟦V0_RUN_ID⟧` (⟦V0_TRACE_LINK⟧) and v1 `⟦V1_RUN_ID⟧` (⟦V1_TRACE_LINK⟧). Quote only findings
-observed in those audits. These are the four patterns to check.
+An initial trial on `gemini-3.5-flash-lite` was discarded before this matrix: roughly a third of
+its first-turn responses returned HTTP 200 with no `message.content`
+(`finish_reason: function_call_filter: MALFORMED_FUNCTION_CALL`), which the client rejects as an
+invalid completion shape. Those discarded runs are the second model series visible in the AI
+Agents overview capture.
+
+**2. What the audit looks for.** The post cites two runs for the same fixture and repetition:
+v0 `v0-api-db-pool-r1-2026-12-19T18-42-56-766Z` ([Sentry trace
+16801214faf94e459b644a0896bf8554](https://mg-agent-lab.sentry.io/explore/traces/trace/16801214faf94e459b644a0896bf8554/))
+and v1 `v1-api-db-pool-r1-2026-12-19T18-43-24-727Z` ([Sentry trace
+1f73ec188dad446ab565c794da4b549c](https://mg-agent-lab.sentry.io/explore/traces/trace/1f73ec188dad446ab565c794da4b549c/)).
+Quote only findings observed in those audits. These are the four patterns the audit checks.
 
 - `duplicate_tool_call` links a repeated successful uncached read to the first one with the same
   tool and arguments. A repeat with no verified delivery adds zero estimated tokens.
@@ -120,6 +140,18 @@ observed in those audits. These are the four patterns to check.
 The estimate divides result length in characters by four and rounds up. It counts the exact result
 in later chat inputs once per responding turn. Measured usage has its own coverage count. Repeated
 text alone cannot predict savings.
+
+In the cited pair, the v0 audit covered 24 spans, 7 model calls and 9 tool calls (3 failed) and
+reported 4,521 input tokens from 7 of 7 model calls with a calculated cost of $0.001360. It
+flagged a `retry_storm` (2 consecutive failed `service_health` attempts, 0 ms of wall time,
+spans `a0b0f5c29994f0cf` and `b9d6a74ddb5c7d05`) and a `failed_tool_loop` (`service_health`
+failed 3 times with the same error, spans `a0414b70d50b0a11`, `a0b0f5c29994f0cf`,
+`b9d6a74ddb5c7d05`). The v1 audit covered 13 spans, 4 model calls and 4 tool calls (2 failed)
+and reported 2,578 input tokens from 4 of 4 model calls with a calculated cost of $0.000825; it
+flagged only a `failed_tool_loop` (`service_health` failed 2 times, spans `964ec558bffe6b44`,
+`8f84da85378ddd1d`). Both audits estimated 0 tokens of repeated-input waste: in this pair the
+v0 extra input came from retries and additional turns, not from re-delivering a successful read
+result. Neither audit reported `duplicate_tool_call` or `context_bloat`.
 
 **3. What changes in v1.** The prompt requests one call per turn in a single JSON object or a
 final answer. The parser also accepts fenced objects and batches. A validation failure blocks the
@@ -140,15 +172,44 @@ file processing are outside it.
 
 ## Traces and Screenshots
 
-⟦SCREENSHOTS⟧ — Capture the AI Agents overview, Models, Tools, v0 Conversations and the AI span
-waterfall where available. Caption each with the relevant run IDs and show matching remote IDs.
-Describe costs and tool errors only where the captures support them.
+The five captures below were taken from the `mg-agent-lab` organization, project `wastewatch`, on
+2026-12-20 (KST) after the benchmark. Files are in `documents/sentry-wastewatch-evidence/`.
+
+1. **AI Agents overview** — `sentry-agents-overview-2026-12-20-0350.png`. Explore → Agents
+   filtered to `gen_ai.response.model:gemini-3.1-flash-lite`, listing the 18 final conversations
+   (`v0-…` / `v1-…`, user `wastewatch-bench`). The top widgets cover the project's whole 24-hour
+   window, so they also include an earlier discarded trial on `gemini-3.5-flash-lite`: Estimated
+   Cost $0.0394 total, of which $0.0183 is the 18 final runs (sum of their recorded
+   `gen_ai.cost.total_tokens`).
+2. **Models** — `sentry-models-2026-12-20-0351.png`. Explore → Traces for
+   `gen_ai.operation.type:ai_client` and `gen_ai.response.model:gemini-3.1-flash-lite`: 91 matching
+   `chat gemini-3.1-flash-lite` spans with the `sum(gen_ai.cost.total_tokens)` chart.
+3. **Tools** — `sentry-tools-2026-12-20-0351.png`. Explore → Traces for
+   `gen_ai.operation.type:tool` and `gen_ai.tool.name:service_health`: 115 matching
+   `execute_tool service_health` spans. Tool spans carry no response-model attribute, so this
+   view includes the earlier trial as well as the final runs.
+4. **v0 Conversations** — `sentry-conversation-v0-2026-12-20-0351.png`. Replay of
+   `v0-api-db-pool-r1-2026-12-19T18-42-56-766Z` (title “Triage Public API 5xx Incident 4821”):
+   7 LLM calls, 4.6K tokens, 9 tool calls with 3 errors. The transcript shows the system prompt,
+   the incident, the tool-call group with three `service_health` failures, and the final
+   answer.
+5. **AI span waterfall** — `sentry-ai-span-waterfall-v0-2026-12-20-0351.png`. Trace
+   `16801214faf94e459b644a0896bf8554` for `v0-api-db-pool-r1-2026-12-19T18-42-56-766Z`: 24 spans,
+   root `gen_ai.invoke_agent` `invoke_agent wastewatch` (span `914d588893e8e22b`, 27.70 s), the
+   seven `gen_ai.chat` spans with their `http.client` children, and the `gen_ai.execute_tool`
+   spans. The trace ID and root span ID match the local ledger row for that run
+   (`runs/v0-api-db-pool-r1-2026-12-19T18-42-56-766Z/ledger.jsonl`).
 
 ## Bonus
 
-- **Conversations.** Check the captured title and replay before describing either. A fenced tool
-  call can execute while appearing as text in the serialized messages.
-- **Broken tool calls.** Compare the rejection attempts in the traces. Mention the Tool Errors
-  widget only if the captures show how it presents those failures.
-- **Repeated input.** Show the span IDs behind an observed finding alongside measured usage,
-  calculated cost coverage and the separate estimate.
+- **Conversations.** The captured v0 replay is titled “Triage Public API 5xx Incident 4821” and
+  shows the system prompt, the incident prompt, a group of 9 tool calls with 3 errors, and the
+  final answer (7 LLM calls, 4.6K tokens).
+- **Broken tool calls.** In the v0 trace, `service_health` failed three times with
+  `error.type=429` before a later attempt succeeded; the Agents overview lists 3 errors for that
+  conversation (2 for its v1 counterpart `v1-api-db-pool-r1-2026-12-19T18-43-24-727Z`). The
+  captures here do not show a Tool Errors widget, so no count from it is quoted.
+- **Repeated input.** Neither audit of the cited pair found repeated-input waste: the
+  `retry_storm` and `failed_tool_loop` findings add zero estimated tokens, and the audit line
+  shows `estimated waste: 0 tokens` against 4,521 measured input tokens (v0, 7 of 7 model calls
+  metered and priced) and 2,578 (v1, 4 of 4). The finding span IDs are listed above.
