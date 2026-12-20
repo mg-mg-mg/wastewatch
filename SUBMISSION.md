@@ -6,12 +6,6 @@ tags: devchallenge, sentrychallenge
 
 _This is a submission for the [Sentry Agent Tracing Challenge](https://dev.to/challenges/sentry-2026-12-02)_
 
-> **Unpublished draft — benchmark complete; publishing waits for approval.** The numbers below
-> come from the 18-run hosted benchmark in `bench/results.json` (requested model
-> `gemini-3.1-flash-lite` at the Google AI Studio OpenAI-compatible endpoint, temperature 0.2,
-> Sentry DSN configured). Run IDs and findings were checked against the local ledgers under
-> `runs/`. The public repository link and hosted demo link are still to be filled in.
-
 ## What I Built
 
 WasteWatch attempts on-call triage for synthetic incidents. In the checkout fixture, success drops
@@ -29,8 +23,8 @@ returned by the endpoint can differ.
 
 ## Demo
 
-- Static demo page — ⟦DEMO_LINK⟧
-- Source code under the MIT license — ⟦REPO_LINK⟧
+- Static demo page — https://mg-mg-mg.github.io/wastewatch/
+- Source code under the MIT license — https://github.com/mg-mg-mg/wastewatch
 
 To reproduce locally, use Bun 1.4.5 with the pinned `@sentry/bun` 11.27.0. Set
 `WASTEWATCH_BASE_URL`, `WASTEWATCH_MODEL`, `WASTEWATCH_API_KEY` if required, and `SENTRY_DSN`
@@ -173,7 +167,7 @@ file processing are outside it.
 ## Traces and Screenshots
 
 The five captures below were taken from the `mg-agent-lab` organization, project `wastewatch`, on
-2026-12-20 (KST) after the benchmark. Files are in `documents/sentry-wastewatch-evidence/`.
+2026-12-20 (KST) after the benchmark.
 
 1. **AI Agents overview** — `sentry-agents-overview-2026-12-20-0350.png`. Explore → Agents
    filtered to `gen_ai.response.model:gemini-3.1-flash-lite`, listing the 18 final conversations
