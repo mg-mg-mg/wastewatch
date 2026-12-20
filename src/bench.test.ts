@@ -262,6 +262,7 @@ test("benchmark compares fully metered pairs and refuses to merge different conf
     expect(html).toContain("Failed tool spans");
     expect(html).toContain("Completed runs with successful SDK flush");
     expect(html).toContain("These traces and audits use the first eligible pair.");
+    expect(html).toContain('<span class="track"><span class="bar"');
     expect(html).toContain("1 fixture × 2 modes × 3 repetitions");
     expect(html).toContain("5 recorded runs");
     expect(html).toContain("Comparison uses 1 fully metered pair");

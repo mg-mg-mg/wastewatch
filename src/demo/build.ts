@@ -78,7 +78,7 @@ function waterfall(items: readonly Item[], title: string): string {
     .map(
       (row) =>
         `<div class="row ${row.tone}"><span class="label" style="padding-left:${row.depth * 14}px">${escapeHtml(row.label)}</span>` +
-        `<span class="bar" style="left:${row.start.toFixed(2)}%;width:${Math.min(row.width, 100 - row.start).toFixed(2)}%"></span>` +
+        `<span class="track"><span class="bar" style="left:min(${row.start.toFixed(2)}%,100% - 2px);width:${Math.min(row.width, 100 - row.start).toFixed(2)}%"></span></span>` +
         `<span class="detail">${escapeHtml(row.detail)}</span></div>`,
     )
     .join("\n");
@@ -157,7 +157,8 @@ ${findingsBlock(audit(hardenedItems).text)}
 :root{--bg:#0f1117;--panel:#171a23;--ink:#e8eaf0;--dim:#9aa3b2;--chat:#4f8cff;--tool:#37c08b;--agent:#8b5cf6;--fail:#ef4444}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
-main{max-width:1080px;margin:0 auto;padding:32px 20px 64px}
+main{max-width:1080px;margin:0 auto;padding:32px 20px 64px;overflow-wrap:anywhere}
+.hero>*,.cols>*,.row>*{min-width:0}
 h1{font-size:30px;line-height:1.2;margin:0 0 8px}
 h2{font-size:19px;margin:34px 0 10px}
 h3{font-size:15px;margin:0 0 8px;color:var(--dim);font-weight:600}
@@ -172,17 +173,29 @@ th{color:var(--dim);font-weight:600;font-size:13px}
 tr:last-child td,tr:last-child th{border-bottom:0}
 .note{color:var(--dim);font-size:13px}
 section{background:var(--panel);border:1px solid #232734;border-radius:12px;padding:14px;margin:12px 0}
-.waterfall{position:relative}
-.row{position:relative;height:24px;display:flex;align-items:center;gap:8px;border-bottom:1px dashed #23273499}
-.label{flex:0 0 240px;font-size:12.5px;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.bar{position:absolute;top:7px;height:10px;border-radius:5px;background:var(--agent);min-width:2px}
+.row{display:grid;grid-template-columns:min(240px,50%) 1fr 84px;min-height:24px;align-items:center;gap:8px;border-bottom:1px dashed #23273499}
+.label{font-size:12.5px}
+.track{position:relative;height:10px;border-radius:5px;background:#23273499}
+.bar{position:absolute;inset-block:0;border-radius:5px;background:var(--agent);min-width:2px}
 .row.chat .bar{background:var(--chat)}.row.tool .bar{background:var(--tool)}.row.fail .bar{background:var(--fail)}
-.detail{margin-left:auto;font-size:11.5px;color:var(--dim);font-variant-numeric:tabular-nums}
+.detail{text-align:right;font-size:11.5px;color:var(--dim);font-variant-numeric:tabular-nums}
 pre.audit{background:#0b0d13;border:1px solid #232734;border-radius:10px;padding:12px;overflow:auto;font-size:12.5px;line-height:1.5;margin:0;white-space:pre-wrap}
 .cols{display:grid;grid-template-columns:1fr 1fr;gap:14px}
 footer{margin-top:34px;color:var(--dim);font-size:12.5px}
 code{background:#0b0d13;border:1px solid #232734;border-radius:5px;padding:1px 5px}
-@media (max-width:820px){.hero{grid-template-columns:repeat(2,1fr)}.cols{grid-template-columns:1fr}.label{flex-basis:150px}}
+@media (max-width:820px){.hero{grid-template-columns:repeat(2,1fr)}.cols{grid-template-columns:1fr}}
+@media (min-width:601px){tr:first-child th,td{white-space:nowrap}}
+@media (max-width:600px){
+  table,tbody{display:block}
+  tr{display:grid;grid-template-columns:1fr 1.1fr 1fr;align-items:baseline;padding:9px 12px;border-bottom:1px solid #232734}
+  tr:last-child{border:0}
+  th,td{border:0;padding:0}
+  tr:first-child th:first-child{position:absolute;clip-path:inset(50%)}
+  tr:not(:first-child) th{grid-column:1/-1}
+  .row{grid-template-columns:1fr 84px;row-gap:3px;padding:6px 0}
+  .label{grid-column:1/-1}
+}
+@media (max-width:360px){main{padding-inline:12px}.hero b{font-size:20px}}
 </style>
 </head>
 <body>
@@ -200,7 +213,7 @@ code{background:#0b0d13;border:1px solid #232734;border-radius:5px;padding:1px 5
 <h2>What the traces showed</h2>
 <p>Comparison uses ${pairs} fully metered ${pairs === 1 ? "pair" : "pairs"} with completed runs and successful SDK flushes. The cards use all eligible pairs. Run counts in the table cover all recorded runs.</p>
 <table>
-<tr><th>Metric</th><th>v0 naive</th><th>v1 hardened</th><th></th></tr>
+<tr><th>Metric</th><th>v0 naive</th><th>v1 hardened</th><th>Change</th></tr>
 ${cards}
 </table>
 
