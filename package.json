@@ -2,7 +2,7 @@
   "name": "wastewatch",
   "version": "0.1.0",
   "private": true,
-  "description": "An AI agent that audits its own Sentry Agent Tracing spans and stops wasting tokens.",
+  "description": "An AI agent that audits its own Sentry Agent Tracing spans and estimates repeated input.",
   "license": "MIT",
   "type": "module",
   "scripts": {

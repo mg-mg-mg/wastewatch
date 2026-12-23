@@ -2,6 +2,8 @@
 
 **WasteWatch attempts synthetic incident triage and estimates repeated input from local Sentry spans.**
 
+Demo: https://mg-mg-mg.github.io/wastewatch/
+
 The benchmark compares two fixed policies, v0 and v1, on the same fixtures, requested model and
 starting prompt. Each run starts with its policy already selected. Later history and the model
 returned by the endpoint can differ. A post-run audit links four kinds of findings to span IDs. A finding can
@@ -186,8 +188,29 @@ refused. Back up the file, delete it and rerun to resume with known pricing.
 ## Results
 
 <!-- RESULTS:START -->
-No hosted benchmark is committed. The default matrix schedules three fixtures × two modes × three
-repetitions. A comparison pairs the same fixture and repetition only when both runs completed
+Across 8 fully metered pairs, **median input tokens per run fell 43% from v0 to v1**.
+The [demo](https://mg-mg-mg.github.io/wastewatch/) shows the results from `bench/results.json`.
+Run `bun run demo` to rebuild `demo/index.html` from those results and the local span ledgers.
+
+The hosted benchmark covered 3 fixtures × 2 modes × 3 repetitions (18 runs) with
+`gemini-3.1-flash-lite` via `https://generativelanguage.googleapis.com/v1beta/openai` at
+temperature 0.2 with a Sentry DSN. All 18 runs completed with a final answer and a successful
+SDK flush. Every chat reported usage in 8 of 9 v0 runs and all 9 v1 runs.
+
+| Across the 8 pairs | v0 naive | v1 hardened |
+| --- | ---: | ---: |
+| Median input tokens per run | 4,521 | 2,578 |
+| Median cost per run | $0.00136 | $0.00082 ($0.00054 less) |
+| Median wall time per run | 27,660 ms | 14,146 ms |
+| Total failed tool spans | 24 | 9 |
+| Total cache hits | 0 | 0 |
+| Median output tokens per run | 144 | 120 |
+| Median fixture facts matched (of 3) | 1 | 1 |
+
+Median input tokens per run (v0 → v1) by fixture were 4,521 → 2,578 for `api-db-pool` (r1 to r3),
+4,781 → 4,133 for `checkout-429` (r1 to r3) and 1,617 → 1,617 for `search-index` (r2 and r3).
+
+A comparison pairs the same fixture and repetition only when both runs completed
 with a final answer, the SDK flush succeeded and every recorded chat reported usage (at least one
 chat per run). Answer scoring counts normalized substring matches against fixture facts. Review
 the answers before drawing conclusions about diagnosis.
